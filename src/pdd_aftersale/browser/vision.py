@@ -265,7 +265,7 @@ class VisionClickSolver:
                 content = _extract_message_text(data)
                 pair, reason = _parse_point_payload(content)
                 point = self._normalize(pair, reason=reason, raw=content)
-                logger.info(
+                logger.debug(
                     "VLM 点选识别成功 (model={}, point=({:.3f}, {:.3f}), reason={})",
                     self._model,
                     point.x_ratio,
@@ -277,14 +277,14 @@ class VisionClickSolver:
                 if not exc.retryable:
                     raise
                 last_error = exc
-                logger.warning(
+                logger.debug(
                     "VLM 点选识别第 {}/{} 次失败: {}", attempt, self._max_retries, exc
                 )
                 if attempt < self._max_retries:
                     await asyncio.sleep(min(1.5 * attempt, 4.0))
             except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError) as exc:
                 last_error = exc
-                logger.warning(
+                logger.debug(
                     "VLM 点选识别第 {}/{} 次失败: {}", attempt, self._max_retries, exc
                 )
                 if attempt < self._max_retries:

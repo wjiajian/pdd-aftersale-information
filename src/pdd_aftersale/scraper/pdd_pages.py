@@ -259,7 +259,7 @@ class PddShopScraper:
     ) -> None:
         self._client = client
         self._shop = shop
-        self._captcha = captcha_handler or CaptchaHandler()
+        self._captcha = captcha_handler or CaptchaHandler(debug=debug)
         self._debug = debug
         self._space_name = shop.space_name
         self._order_page = "p1"
@@ -308,7 +308,11 @@ class PddShopScraper:
         )
         await self._ensure_logged_in(self._order_page)
         await self._captcha.handle_if_present(
-            self._client, self._space_name, self._order_page, f"{self._shop.shop_id}_init_order"
+            self._client,
+            self._space_name,
+            self._order_page,
+            f"{self._shop.shop_id}_init_order",
+            shop_name=self._shop.shop_name,
         )
         await self._wait_for_order_page_ready(timeout=20.0)
         await self._dismiss_non_captcha_overlays()
@@ -319,7 +323,7 @@ class PddShopScraper:
             except Exception:
                 pass
 
-        logger.info(
+        (logger.info if self._debug else logger.debug)(
             "[{}] 单页常驻初始化完成 (profile={}, debug={}, order_page={})",
             self._shop.shop_name,
             self._shop.profile_id,
@@ -433,7 +437,7 @@ class PddShopScraper:
             except PageElementCheckError as exc:
                 if "缺少 aftersaleDetail" in str(exc):
                     if attempt == 0:
-                        logger.warning(
+                        (logger.warning if self._debug else logger.debug)(
                             "[{}] 售后详情 SSR 缺少 aftersaleDetail ({}), 自动打开临时页探测验证码或 CSR 渲染...",
                             self._shop.shop_name,
                             aftersale_id,
@@ -443,7 +447,7 @@ class PddShopScraper:
                         )
                         # 若临时页已拿到完整的结构化 aftersaleDetail（__NEXT_DATA__ 或 React Fiber），直接返回
                         if structured_res is not None:
-                            logger.info(
+                            (logger.info if self._debug else logger.debug)(
                                 "[{}] 临时页已获取完整结构化售后详情 ({}), 跳过二次 SSR fetch",
                                 self._shop.shop_name,
                                 aftersale_id,
@@ -455,7 +459,7 @@ class PddShopScraper:
                             continue
                     # 二次 page_fetch 仍被 SSR 降级，但临时浏览器页已正常渲染并校单通过 -> 复用临时页 DOM 提取结果
                     if dom_fallback_result is not None:
-                        logger.info(
+                        (logger.info if self._debug else logger.debug)(
                             "[{}] SSR fetch 降级无 aftersaleDetail，已回退使用临时页 CSR 渲染结果 ({})",
                             self._shop.shop_name,
                             aftersale_id,
@@ -687,6 +691,7 @@ class PddShopScraper:
                         self._space_name,
                         temp_label,
                         f"{self._shop.shop_id}_as_captcha_{aftersale_id}",
+                        shop_name=self._shop.shop_name,
                     )
                     if solved:
                         captcha_solved = True
@@ -765,7 +770,11 @@ class PddShopScraper:
         self.order_page_queries += 1
         await self._ensure_logged_in(self._order_page)
         await self._captcha.handle_if_present(
-            self._client, self._space_name, self._order_page, f"{self._shop.shop_id}_order_{order_id}"
+            self._client,
+            self._space_name,
+            self._order_page,
+            f"{self._shop.shop_id}_order_{order_id}",
+            shop_name=self._shop.shop_name,
         )
 
         # 先移开鼠标收起可能残留的悬浮框
@@ -955,7 +964,7 @@ class PddShopScraper:
                 )
             except Exception as exc:
                 if attempt == 0 and self._is_pointer_intercept_error(exc):
-                    logger.warning(
+                    (logger.warning if self._debug else logger.debug)(
                         "[{}] 订单输入框被页面浮层遮挡 ({})，清理非验证码浮层后重试...",
                         self._shop.shop_name,
                         order_id,
@@ -965,6 +974,7 @@ class PddShopScraper:
                         self._space_name,
                         self._order_page,
                         f"{self._shop.shop_id}_order_fill_{order_id}",
+                        shop_name=self._shop.shop_name,
                     )
                     await self._dismiss_non_captcha_overlays()
                     continue
@@ -1085,7 +1095,7 @@ class PddShopScraper:
                 page=self._order_page,
             )
             if isinstance(result, dict) and result.get("clearedCount"):
-                logger.info(
+                (logger.info if self._debug else logger.debug)(
                     "[{}] 已清理 {} 个遮挡页面的非验证码浮层: {}",
                     self._shop.shop_name,
                     result["clearedCount"],
@@ -1109,7 +1119,7 @@ class PddShopScraper:
         except Exception as exc:
             if not self._is_pointer_intercept_error(exc):
                 raise
-            logger.warning(
+            (logger.warning if self._debug else logger.debug)(
                 "[{}] 点击「查询」按钮被浮层遮挡 ({})，排查验证码并清理非验证码浮层后重试: {}",
                 self._shop.shop_name,
                 order_id,
@@ -1122,6 +1132,7 @@ class PddShopScraper:
             self._space_name,
             self._order_page,
             f"{self._shop.shop_id}_order_click_{order_id}",
+            shop_name=self._shop.shop_name,
         )
         await self._dismiss_non_captcha_overlays()
 
@@ -1135,7 +1146,7 @@ class PddShopScraper:
         except Exception as exc:
             if not self._is_pointer_intercept_error(exc):
                 raise
-            logger.warning(
+            (logger.warning if self._debug else logger.debug)(
                 "[{}] 清理浮层后仍被遮挡 ({})，回退至页面内 DOM 点击「查询」按钮: {}",
                 self._shop.shop_name,
                 order_id,
@@ -1148,6 +1159,7 @@ class PddShopScraper:
             self._space_name,
             self._order_page,
             f"{self._shop.shop_id}_order_domclick_{order_id}",
+            shop_name=self._shop.shop_name,
         )
         clicked = await self._client.evaluate(
             self._space_name,
@@ -1199,7 +1211,11 @@ class PddShopScraper:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             await self._captcha.handle_if_present(
-                self._client, self._space_name, self._order_page, f"{self._shop.shop_id}_order_{order_id}"
+                self._client,
+                self._space_name,
+                self._order_page,
+                f"{self._shop.shop_id}_order_{order_id}",
+                shop_name=self._shop.shop_name,
             )
             state = await self._client.evaluate(
                 self._space_name,

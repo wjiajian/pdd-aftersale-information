@@ -79,7 +79,7 @@ class EgoBridgeClient:
             # 强制不弹出控制台窗口，避免遮挡前台影刀 RPA
             creationflags = subprocess.CREATE_NO_WINDOW
 
-        logger.info("正在后台启动 ego-browser Bridge: {}", ego_bin)
+        logger.debug("正在后台启动 ego-browser Bridge: {}", ego_bin)
         self._proc = await asyncio.create_subprocess_exec(
             str(ego_bin),
             "nodejs",
@@ -114,7 +114,7 @@ class EgoBridgeClient:
         )
 
         health = await self.health()
-        logger.info(
+        logger.debug(
             "ego-browser Bridge 已就绪 (port={}, node={}, pid={})",
             self._port,
             health.get("nodeVersion"),

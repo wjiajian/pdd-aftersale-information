@@ -69,6 +69,9 @@ class BatchRunReport:
         }
 
 
+PRODUCTION_LOG_EVERY = 100
+
+
 def default_target_date() -> date:
     """默认抓取昨天的售后记录。"""
     return date.today() - timedelta(days=1)
@@ -93,7 +96,7 @@ async def _run_single_shop(
         pending_count=len(rows),
     )
     if not rows:
-        logger.info("[{}] 待抓取 0 条，跳过打开浏览器空间", shop.shop_name)
+        (logger.info if debug else logger.debug)("[{}] 待抓取 0 条，跳过打开浏览器空间", shop.shop_name)
         return stats
 
     t0 = time.perf_counter()
@@ -101,7 +104,9 @@ async def _run_single_shop(
         # 预加载该店铺同表历史已抓过的 SKU 映射，大幅减少订单页重复查询
         initial_sku_cache = await repo.load_sku_cache_for_shop(shop.shop_id)
         stats.sku_cache_preloaded = len(initial_sku_cache)
-        logger.info("[{}] 预加载历史 SKU 缓存 {} 条", shop.shop_name, stats.sku_cache_preloaded)
+        (logger.info if debug else logger.debug)(
+            "[{}] 预加载历史 SKU 缓存 {} 条", shop.shop_name, stats.sku_cache_preloaded
+        )
 
         # 每家店铺独享 1 个 ego-browser nodejs Bridge 进程，彻底消除单进程内的 lock/session 串行排队
         async with EgoBridgeClient(settings, rpc_timeout=90.0) as client:
@@ -124,7 +129,7 @@ async def _run_single_shop(
                 while idx <= len(rows):
                     row = rows[idx - 1]
                     try:
-                        scraped = await _scrape_row_with_retry(scraper, row)
+                        scraped = await _scrape_row_with_retry(scraper, row, debug=debug)
                         if not dry_run:
                             await repo.update_scraped_result(row.row_id, scraped)
 
@@ -144,17 +149,18 @@ async def _run_single_shop(
                                     "item_id": scraped.item_id,
                                 }
                             )
-                        logger.info(
-                            "[{}] ({}/{}) 完成 aftersale={} order={} item_id={} product_id={} imgs={}",
-                            shop.shop_name,
-                            idx,
-                            len(rows),
-                            row.aftersale_id,
-                            row.order_id,
-                            scraped.item_id,
-                            scraped.product_id,
-                            len(scraped.aftersale_images),
-                        )
+                        if debug:
+                            logger.info(
+                                "[{}] ({}/{}) 完成 aftersale={} order={} item_id={} product_id={} imgs={}",
+                                shop.shop_name,
+                                idx,
+                                len(rows),
+                                row.aftersale_id,
+                                row.order_id,
+                                scraped.item_id,
+                                scraped.product_id,
+                                len(scraped.aftersale_images),
+                            )
                     except SilentRateLimitError as exc:
                         if rate_limit_streak < len(backoff_schedule):
                             base_wait = backoff_schedule[rate_limit_streak]
@@ -269,6 +275,17 @@ async def _run_single_shop(
                             )
                             break
 
+                    if not debug and idx % PRODUCTION_LOG_EVERY == 0:
+                        logger.info(
+                            "[{}] 抓取进度 ({}/{}) 成功={} 失败={} 耗时={:.1f}s",
+                            shop.shop_name,
+                            idx,
+                            len(rows),
+                            stats.succeeded,
+                            stats.failed,
+                            time.perf_counter() - t0,
+                        )
+
                     if idx < len(rows):
                         # 批次冷却：每完成 N 条额外休息一段随机时间以降低长跑频控风险
                         if (
@@ -279,7 +296,7 @@ async def _run_single_shop(
                             cooldown = random.uniform(
                                 settings.batch_cooldown_min, settings.batch_cooldown_max
                             )
-                            logger.info(
+                            (logger.info if debug else logger.debug)(
                                 "[{}] 已处理 {}/{} 条，执行防风控批次冷却 {:.1f}s...",
                                 shop.shop_name,
                                 idx,
@@ -319,7 +336,7 @@ async def _run_single_shop(
     return stats
 
 
-async def _scrape_row_with_retry(scraper: PddShopScraper, row: AftersaleTaskRow):
+async def _scrape_row_with_retry(scraper: PddShopScraper, row: AftersaleTaskRow, *, debug: bool = False):
     """单条记录非致命瞬时异常（如超时）自动重试 1 次；静默频控直接交上层做退避冷却。"""
     for attempt in range(2):
         try:
@@ -330,7 +347,7 @@ async def _scrape_row_with_retry(scraper: PddShopScraper, row: AftersaleTaskRow)
             if "browser permission prompt" in str(exc).lower():
                 raise
             if attempt == 0:
-                logger.warning(
+                (logger.warning if debug else logger.debug)(
                     "[{}] 单条抓取瞬时失败将重试 (aftersale={}): {}",
                     scraper.shop.shop_name,
                     row.aftersale_id,
@@ -408,7 +425,7 @@ async def run_daily_batch(
             ]
         else:
             solver = SliderSolver()
-            captcha_handler = CaptchaHandler(solver=solver, settings=settings)
+            captcha_handler = CaptchaHandler(solver=solver, settings=settings, debug=debug)
             sem = asyncio.Semaphore(settings.max_concurrency)
             init_lock = asyncio.Lock()
 
@@ -442,6 +459,15 @@ async def run_daily_batch(
         total_failed=sum(s.failed for s in shop_stats),
         total_elapsed_sec=total_elapsed,
         shops=shop_stats,
+    )
+
+    logger.info(
+        "批处理任务结束: dt={}, 待抓={}, 成功={}, 失败={}, 耗时={}s",
+        report.target_date,
+        report.total_pending,
+        report.total_succeeded,
+        report.total_failed,
+        report.total_elapsed_sec,
     )
 
     # 推送飞书每日执行汇总

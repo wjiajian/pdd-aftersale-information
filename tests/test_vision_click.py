@@ -516,3 +516,72 @@ async def test_cli_vision_check_crop_validation(tmp_path: Path) -> None:
         await _cmd_vision_check(settings, str(img_path), "请点击", crop="10,20,0,50")
     with pytest.raises(ValueError, match="超出图片尺寸"):
         await _cmd_vision_check(settings, str(img_path), "请点击", crop="150,10,100,50")
+
+
+async def test_production_captcha_logs_once_per_encounter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """正式运行模式下每次遇到验证码（含多次尝试/刷新）仅输出 1 条日志。"""
+    from loguru import logger
+    import pdd_aftersale.scraper.captcha as captcha_mod
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(captcha_mod.asyncio, "sleep", fake_sleep)
+
+    # 1. 无验证码时输出 0 条日志
+    messages: list[str] = []
+    sink_id = logger.add(lambda msg: messages.append(msg.record["message"]), level="INFO")
+    try:
+        client_none = _FakeClient([{"present": False}], [{"present": False}])
+        handler = CaptchaHandler(
+            solver=object(),  # type: ignore[arg-type]
+            click_solver=_StubClickSolver(ClickPoint(x_ratio=0.5, y_ratio=0.5, reason="ok")),  # type: ignore[arg-type]
+            max_attempts=3,
+            screenshot_dir=tmp_path,
+            debug=False,
+        )
+        assert (
+            await handler.handle_if_present(
+                client_none, "space", "p1", "663599807_order_1", shop_name="官方店"  # type: ignore[arg-type]
+            )
+            is False
+        )
+        assert messages == []
+
+        # 2. 点选验证码经过 2 轮尝试+刷新才通过，正式模式依然只输出 1 条日志
+        client_retry = _FakeClient(
+            [_click_info(), _click_info("请点击最大的红色圆锥"), _click_info(), {"present": False}]
+        )
+        assert (
+            await handler.handle_if_present(
+                client_retry, "space", "p1", "663599807_order_2", shop_name="官方店"  # type: ignore[arg-type]
+            )
+            is True
+        )
+        assert len(messages) == 1
+        assert "[官方店]" in messages[0]
+        assert "点选验证码" in messages[0]
+        assert "已自动通过" in messages[0]
+
+        # 3. 验证码连续失败也仅输出 1 条日志
+        messages.clear()
+        client_fail = _FakeClient([_click_info() for _ in range(10)])
+        handler_fail = CaptchaHandler(
+            solver=object(),  # type: ignore[arg-type]
+            click_solver=_StubClickSolver(VisionClickError("VLM 不可用")),  # type: ignore[arg-type]
+            max_attempts=2,
+            screenshot_dir=tmp_path,
+            debug=False,
+        )
+        with pytest.raises(CaptchaFailedError):
+            await handler_fail.handle_if_present(
+                client_fail, "space", "p1", "663599807_order_3", shop_name="官方店"  # type: ignore[arg-type]
+            )
+        assert len(messages) == 1
+        assert "[官方店]" in messages[0]
+        assert "自动过检失败" in messages[0]
+    finally:
+        logger.remove(sink_id)
+

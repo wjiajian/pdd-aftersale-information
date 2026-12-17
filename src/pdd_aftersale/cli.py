@@ -32,7 +32,7 @@ def _setup_logging(settings: Settings, debug: bool = False) -> None:
     )
     logger.add(
         settings.log_dir / "app_{time:YYYY-MM-DD}.log",
-        level="DEBUG",
+        level="DEBUG" if debug else "INFO",
         rotation="00:00",
         retention="14 days",
         encoding="utf-8",

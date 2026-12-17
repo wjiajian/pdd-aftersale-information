@@ -37,17 +37,25 @@ class AftersaleTaskRow:
 
 @dataclass(frozen=True)
 class ScrapedAftersaleData:
-    """单条售后与对应商品的抓取结果（空值使用空字符串 / 空 JSON 数组，区分未抓取的 NULL）。"""
+    """单条售后与对应商品的抓取结果（售后内容或图片为空时保持 NULL，不写入空串/空格/空列表）。"""
 
-    aftersale_information: str
+    aftersale_information: str | None
     aftersale_images: list[str]
     product_name: str
     product_id: str
     item_id: str
 
+    def __post_init__(self) -> None:
+        if self.aftersale_information is not None:
+            cleaned = self.aftersale_information.strip()
+            object.__setattr__(self, "aftersale_information", cleaned if cleaned else None)
+
     @property
-    def aftersale_image_json(self) -> str:
-        return json.dumps(self.aftersale_images, ensure_ascii=False)
+    def aftersale_image_json(self) -> str | None:
+        cleaned_images = [url.strip() for url in self.aftersale_images if url and url.strip()]
+        if not cleaned_images:
+            return None
+        return json.dumps(cleaned_images, ensure_ascii=False)
 
 
 class AftersaleRepository:
@@ -81,11 +89,11 @@ class AftersaleRepository:
             where_parts.append("dt = :target_date")
             params["target_date"] = target_date
         if not include_filled:
+            # aftersale_information / aftersale_image 为空时保持 NULL，
+            # 全部 5 个字段在同一短事务原子回写，以商品三字段是否仍为 NULL 判定未抓取。
             where_parts.append(
                 "("
-                "aftersale_information IS NULL "
-                "OR aftersale_image IS NULL "
-                "OR product_name IS NULL "
+                "product_name IS NULL "
                 "OR product_id IS NULL "
                 "OR item_id IS NULL"
                 ")"

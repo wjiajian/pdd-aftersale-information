@@ -24,6 +24,7 @@
 │   └── shops.example.yaml          # 店铺与 Profile 映射示例（真实 config/shops.yaml 已 gitignore）
 ├── scripts/
 │   ├── bootstrap.ps1               # 自包含安装 uv + 同步 Python 3.11 .venv
+│   ├── install_schedule.ps1        # 读取 .env 的 SCHEDULE_TIME（默认 13:00）注册/更新 Windows 每日计划任务
 │   └── run_daily.ps1               # Windows 任务计划程序静默入口（pythonw.exe）
 ├── src/pdd_aftersale/
 │   ├── cli.py                      # CLI 入口（pdd-aftersale）与各类 *-check 自检子命令
@@ -76,7 +77,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap.ps1
    - 严禁触碰系统剪贴板、物理键鼠或调用 `keyboard.paste()`；交互必须走隔离的 DOM / CDP / `page_fetch` 通道。
    - Windows 下拉起子进程必须使用 `subprocess.CREATE_NO_WINDOW`，定时脚本通过 `pythonw.exe` 隐藏窗口运行；非调试模式（未传 `--debug` 且 `.env` 未开启 `DEBUG=true`）保持浏览器窗口最小化不抢焦点。
 2. **严格数据语义（禁止静默写空）**
-   - 数据库中 `NULL` 表示「尚未抓取」，已抓取但确实无内容时写入空字符串 `""` 或空 JSON 数组 `"[]"`（`ScrapedAftersaleData`）。
+   - 售后内容（`aftersale_information`）或售后图片（`aftersale_image`）实际为空时保持 `NULL`（不写入空格、空字符串或空 JSON 列表 `"[]"`）；全部 5 个目标字段在同一短事务原子回写，未抓取记录以商品三字段（`product_name` / `product_id` / `item_id`）仍为 `NULL` 判定。
    - 页面关键元素缺失、解析异常或登录失效时必须抛出明确异常，绝不静默写空覆盖数据。
    - 动态拼接表名与 Schema 必须经 `repository._safe_identifier` 校验，所有查询值使用参数化绑定。
 3. **并发隔离与防重入**

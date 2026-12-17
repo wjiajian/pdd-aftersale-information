@@ -640,3 +640,239 @@ async def test_fetch_aftersale_detail_csr_fallback_avoids_false_rate_limit(
     with pytest.raises(SilentRateLimitError):
         await s4.fetch_aftersale_detail("24613264432898", "261212-614025193800282")
 
+
+@pytest.mark.asyncio
+async def test_scraped_data_empty_values_remain_null_and_pending_query() -> None:
+    """售后内容或图片为空时保持 None(NULL)，不写空格或空列表；未抓取查询不因二者为 NULL 重复抓取。"""
+    from datetime import date
+
+    from pdd_aftersale.db.repository import AftersaleRepository
+
+    empty_data = ScrapedAftersaleData(
+        aftersale_information="   ",
+        aftersale_images=["", "  "],
+        product_name="测试商品",
+        product_id="SKU001",
+        item_id="KQ001",
+    )
+    assert empty_data.aftersale_information is None
+    assert empty_data.aftersale_image_json is None
+
+    empty_data2 = ScrapedAftersaleData(
+        aftersale_information="",
+        aftersale_images=[],
+        product_name="测试商品",
+        product_id="SKU001",
+        item_id="KQ001",
+    )
+    assert empty_data2.aftersale_information is None
+    assert empty_data2.aftersale_image_json is None
+
+    filled_data = ScrapedAftersaleData(
+        aftersale_information="  尺码偏小  ",
+        aftersale_images=[" https://img.pddpic.com/a.jpg "],
+        product_name="测试商品",
+        product_id="SKU001",
+        item_id="KQ001",
+    )
+    assert filled_data.aftersale_information == "尺码偏小"
+    assert filled_data.aftersale_image_json == '["https://img.pddpic.com/a.jpg"]'
+
+    executed: list[tuple[str, dict]] = []
+
+    class _FakeResult:
+        rowcount = 1
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return []
+
+    class _FakeConn:
+        def execute(self, stmt, params=None):
+            executed.append((str(stmt), dict(params or {})))
+            return _FakeResult()
+
+    class _FakeDB:
+        async def run_in_tx(self, fn):
+            return fn(_FakeConn())
+
+    repo = AftersaleRepository(db=_FakeDB(), settings=Settings())  # type: ignore[arg-type]
+    await repo.update_scraped_result(101, empty_data)
+    update_sql, update_params = executed[-1]
+    assert "UPDATE" in update_sql
+    assert update_params["aftersale_information"] is None
+    assert update_params["aftersale_image"] is None
+
+    await repo.fetch_pending_for_shop("663599807", target_date=date(2026, 12, 16), include_filled=False)
+    select_sql, _ = executed[-1]
+    assert "product_name IS NULL" in select_sql
+    assert "product_id IS NULL" in select_sql
+    assert "item_id IS NULL" in select_sql
+    assert "aftersale_information IS NULL" not in select_sql
+    assert "aftersale_image IS NULL" not in select_sql
+
+
+@pytest.mark.asyncio
+async def test_production_mode_logs_every_100_rows_per_shop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """正式运行模式下单店铺每 100 条仅输出一次进度日志，不逐条刷屏也不输出批次冷却日志。"""
+    import asyncio
+    from datetime import date
+
+    from loguru import logger
+
+    from pdd_aftersale.db.repository import AftersaleTaskRow
+    from pdd_aftersale.scraper import runner
+
+    settings = Settings(
+        SCRAPE_DELAY_MIN=0.0,
+        SCRAPE_DELAY_MAX=0.0,
+        BATCH_COOLDOWN_EVERY=80,
+        BATCH_COOLDOWN_MIN=1.0,
+        BATCH_COOLDOWN_MAX=1.0,
+        FEISHU_ALERT_ENABLED=False,
+    )
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(runner.asyncio, "sleep", fake_sleep)
+
+    class _DummyBridge:
+        def __init__(self, *a, **kw) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a) -> None:
+            pass
+
+    class _DummyScraper:
+        def __init__(self, *a, **kw) -> None:
+            self.shop = kw["shop"]
+            self.sku_cache_hits = 0
+            self.order_page_queries = 0
+
+        async def open(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        async def scrape_row(self, row: AftersaleTaskRow) -> ScrapedAftersaleData:
+            return ScrapedAftersaleData(
+                aftersale_information=None,
+                aftersale_images=[],
+                product_name="商品",
+                product_id="SKU1",
+                item_id="KQ1",
+            )
+
+    class _DummyRepo:
+        async def load_sku_cache_for_shop(self, shop_id: str) -> dict:
+            return {}
+
+        async def update_scraped_result(self, row_id: int, data: ScrapedAftersaleData) -> int:
+            return 1
+
+    monkeypatch.setattr(runner, "EgoBridgeClient", _DummyBridge)
+    monkeypatch.setattr(runner, "PddShopScraper", _DummyScraper)
+
+    shop = ShopConfig(shop_id="663599807", shop_name="官方店", profile_id="Profile 2")
+    rows_250 = [
+        AftersaleTaskRow(i, date(2026, 12, 16), "663599807", "官方店", f"as{i}", f"ord{i}")
+        for i in range(1, 251)
+    ]
+
+    info_messages: list[str] = []
+    sink_id = logger.add(lambda msg: info_messages.append(msg.record["message"]), level="INFO")
+    try:
+        stats = await runner._run_single_shop(
+            shop=shop,
+            rows=rows_250,
+            repo=_DummyRepo(),  # type: ignore[arg-type]
+            notifier=FeishuNotifier(settings, force_disable=True),
+            captcha_handler=None,  # type: ignore[arg-type]
+            settings=settings,
+            dry_run=False,
+            debug=False,
+            sem=asyncio.Semaphore(1),
+            init_lock=asyncio.Lock(),
+        )
+    finally:
+        logger.remove(sink_id)
+
+    assert stats.succeeded == 250
+    assert len(info_messages) == 2
+    assert "(100/250)" in info_messages[0]
+    assert "(200/250)" in info_messages[1]
+
+    # debug 模式保持逐条输出
+    debug_messages: list[str] = []
+    sink_id2 = logger.add(lambda msg: debug_messages.append(msg.record["message"]), level="INFO")
+    try:
+        await runner._run_single_shop(
+            shop=shop,
+            rows=rows_250[:3],
+            repo=_DummyRepo(),  # type: ignore[arg-type]
+            notifier=FeishuNotifier(settings, force_disable=True),
+            captcha_handler=None,  # type: ignore[arg-type]
+            settings=settings,
+            dry_run=True,
+            debug=True,
+            sem=asyncio.Semaphore(1),
+            init_lock=asyncio.Lock(),
+        )
+    finally:
+        logger.remove(sink_id2)
+
+    completed_lines = [m for m in debug_messages if "完成 aftersale=" in m]
+    assert len(completed_lines) == 3
+
+
+def test_settings_schedule_time_default_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic import ValidationError
+
+    monkeypatch.delenv("SCHEDULE_TIME", raising=False)
+    monkeypatch.delenv("SCHEDULE_TASK_NAME", raising=False)
+    default_cfg = Settings(_env_file=None)
+    assert default_cfg.schedule_time == "13:00"
+    assert default_cfg.schedule_task_name == "PddAftersaleDailyScrape"
+
+    monkeypatch.setenv("SCHEDULE_TIME", "9:05")
+    assert Settings(_env_file=None).schedule_time == "09:05"
+
+    monkeypatch.setenv("SCHEDULE_TIME", "15:30")
+    assert Settings(_env_file=None).schedule_time == "15:30"
+
+    monkeypatch.setenv("SCHEDULE_TIME", "")
+    assert Settings(_env_file=None).schedule_time == "13:00"
+
+    for bad in ("25:00", "13:60", "1pm", "13:00:00"):
+        monkeypatch.setenv("SCHEDULE_TIME", bad)
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None)
+
+
+def test_setup_logging_file_level_respects_debug(tmp_path: Path) -> None:
+    from loguru import logger
+
+    from pdd_aftersale.cli import _setup_logging
+
+    settings = Settings(_env_file=None, LOG_DIR=tmp_path)
+    _setup_logging(settings, debug=False)
+    logger.debug("hidden_debug_line")
+    logger.info("visible_info_line")
+    logger.remove()
+
+    log_files = list(tmp_path.glob("app_*.log"))
+    assert len(log_files) == 1
+    text = log_files[0].read_text(encoding="utf-8")
+    assert "hidden_debug_line" not in text
+    assert "visible_info_line" in text
+
+

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any
@@ -99,6 +100,10 @@ class Settings(BaseSettings):
     feishu_webhook_secret: str = Field(default="", alias="FEISHU_WEBHOOK_SECRET")
     feishu_alert_enabled: bool = Field(default=False, alias="FEISHU_ALERT_ENABLED")
 
+    # Windows 每日定时任务配置（24 小时制 HH:MM，默认下午 1 点 13:00）
+    schedule_time: str = Field(default="13:00", alias="SCHEDULE_TIME")
+    schedule_task_name: str = Field(default="PddAftersaleDailyScrape", alias="SCHEDULE_TASK_NAME")
+
     # 本地运行目录
     log_dir: Path = Field(default=Path("logs"), alias="LOG_DIR")
     runtime_dir: Path = Field(default=Path("runtime"), alias="RUNTIME_DIR")
@@ -109,6 +114,24 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_str(cls, value: Any) -> str:
         return str(value).strip() if value is not None else ""
+
+    @field_validator("schedule_time", mode="before")
+    @classmethod
+    def _validate_schedule_time(cls, value: Any) -> str:
+        raw = str(value).strip() if value is not None else ""
+        if not raw:
+            return "13:00"
+        match = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", raw)
+        if not match:
+            raise ValueError(f"SCHEDULE_TIME 格式错误（需为 24 小时制 HH:MM，如 13:00）: {raw!r}")
+        hour, minute = int(match.group(1)), int(match.group(2))
+        return f"{hour:02d}:{minute:02d}"
+
+    @field_validator("schedule_task_name", mode="before")
+    @classmethod
+    def _validate_schedule_task_name(cls, value: Any) -> str:
+        raw = str(value).strip() if value is not None else ""
+        return raw or "PddAftersaleDailyScrape"
 
     @property
     def vlm_enabled(self) -> bool:

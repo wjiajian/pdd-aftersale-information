@@ -272,14 +272,28 @@ class CaptchaHandler:
         screenshot_dir: Path | None = None,
         settings: Any | None = None,
         click_solver: VisionClickSolver | None = None,
+        debug: bool | None = None,
     ) -> None:
         self._solver = solver or SliderSolver()
         self._max_attempts = max_attempts
         self._screenshot_dir = screenshot_dir or Path("screenshots")
         self._settings = settings
         self._click_solver = click_solver
+        self._debug = bool(getattr(settings, "debug", False)) if debug is None else bool(debug)
         # 需要时才构造 VLM 求解器，避免未配置 VLM 的环境额外加载配置
         self._click_solver_ready = False
+
+    def _log_detail_info(self, message: str, *args: Any) -> None:
+        if self._debug:
+            logger.info(message, *args)
+        else:
+            logger.debug(message, *args)
+
+    def _log_detail_warning(self, message: str, *args: Any) -> None:
+        if self._debug:
+            logger.warning(message, *args)
+        else:
+            logger.debug(message, *args)
 
     def _get_click_solver(self) -> VisionClickSolver:
         if self._click_solver is None and not self._click_solver_ready:
@@ -336,6 +350,8 @@ class CaptchaHandler:
         space_name: str,
         page_label: str,
         context_tag: str = "",
+        *,
+        shop_name: str = "",
     ) -> bool:
         """检测并尝试解决验证码（优先精准匹配点选，其次滑块，兼容二者切换）。
 
@@ -348,20 +364,51 @@ class CaptchaHandler:
         click_info: dict[str, Any] = await client.evaluate(
             space_name, _DETECT_CLICK_JS, page=page_label
         )
-        if click_info and click_info.get("present"):
-            return await self._solve_click(
-                client, space_name, page_label, click_info, context_tag
+        is_click = bool(click_info and click_info.get("present"))
+        slider_info: dict[str, Any] | None = None
+        if not is_click:
+            slider_info = await client.evaluate(
+                space_name, _DETECT_SLIDER_JS, page=page_label
             )
+            if not slider_info or not slider_info.get("present"):
+                return False
 
-        slider_info: dict[str, Any] = await client.evaluate(
-            space_name, _DETECT_SLIDER_JS, page=page_label
-        )
-        if not slider_info or not slider_info.get("present"):
-            return False
+        trace: dict[str, Any] = {"kinds": [], "attempts": 0, "instruction": ""}
+        display_tag = shop_name or context_tag or space_name
+        try:
+            if is_click:
+                passed = await self._solve_click(
+                    client, space_name, page_label, click_info, context_tag, trace=trace
+                )
+            else:
+                assert slider_info is not None
+                passed = await self._solve_slider(
+                    client, space_name, page_label, slider_info, context_tag, trace=trace
+                )
+        except CaptchaFailedError as exc:
+            if not self._debug:
+                kind_label = "->".join(trace["kinds"]) or ("点选" if is_click else "滑块")
+                logger.warning(
+                    "[{}] 遇到{}验证码，自动过检失败 (尝试{}次): {}",
+                    display_tag,
+                    kind_label,
+                    trace["attempts"],
+                    exc,
+                )
+            raise
 
-        return await self._solve_slider(
-            client, space_name, page_label, slider_info, context_tag
-        )
+        if passed and not self._debug:
+            kind_label = "->".join(trace["kinds"]) or ("点选" if is_click else "滑块")
+            instruction = str(trace.get("instruction") or "").strip()
+            extra = f", 题面={instruction}" if instruction else ""
+            logger.warning(
+                "[{}] 遇到{}验证码，已自动通过 (尝试{}次{})",
+                display_tag,
+                kind_label,
+                trace["attempts"],
+                extra,
+            )
+        return passed
 
     async def _solve_slider(
         self,
@@ -372,8 +419,11 @@ class CaptchaHandler:
         context_tag: str,
         *,
         allow_handoff: bool = True,
+        trace: dict[str, Any] | None = None,
     ) -> bool:
-        logger.warning("[{}] 检测到滑块验证弹窗，开始自动识别处理...", context_tag or space_name)
+        if trace is not None and "滑块" not in trace["kinds"]:
+            trace["kinds"].append("滑块")
+        self._log_detail_warning("[{}] 检测到滑块验证弹窗，开始自动识别处理...", context_tag or space_name)
 
         for attempt in range(1, self._max_attempts + 1):
             bg = info.get("bg")
@@ -388,12 +438,21 @@ class CaptchaHandler:
                     )
                     if click_info and click_info.get("present"):
                         return await self._solve_click(
-                            client, space_name, page_label, click_info, context_tag, allow_handoff=False
+                            client,
+                            space_name,
+                            page_label,
+                            click_info,
+                            context_tag,
+                            allow_handoff=False,
+                            trace=trace,
                         )
                 await self._save_failure_shot(client, space_name, page_label, f"{context_tag}_unrecognized")
                 raise CaptchaFailedError(
                     f"检测到验证码弹窗但无法定位滑块元素（可能已升级为非滑块验证）: {info.get('boxText', '')}"
                 )
+
+            if trace is not None:
+                trace["attempts"] += 1
 
             bg_bytes = await self._load_image_bytes(client, space_name, page_label, bg["src"])
             slider_bytes = await self._load_image_bytes(client, space_name, page_label, slider_img["src"])
@@ -413,7 +472,7 @@ class CaptchaHandler:
             start_y = float(handle_rect["y"]) + float(handle_rect["height"]) / 2.0
             track = self._solver.build_human_track(start_x, start_y, distance_x)
 
-            logger.info(
+            self._log_detail_info(
                 "[{}] 滑块尝试 {}/{}: offset_css={:.1f}, distance_x={:.1f}, track_points={}",
                 context_tag or space_name,
                 attempt,
@@ -439,13 +498,21 @@ class CaptchaHandler:
                 )
                 if click_after and click_after.get("present"):
                     if allow_handoff:
-                        logger.warning("[{}] 滑块后升级为点选验证码，转交点选求解...", context_tag or space_name)
+                        self._log_detail_warning(
+                            "[{}] 滑块后升级为点选验证码，转交点选求解...", context_tag or space_name
+                        )
                         return await self._solve_click(
-                            client, space_name, page_label, click_after, context_tag, allow_handoff=False
+                            client,
+                            space_name,
+                            page_label,
+                            click_after,
+                            context_tag,
+                            allow_handoff=False,
+                            trace=trace,
                         )
                     await self._save_failure_shot(client, space_name, page_label, f"{context_tag}_escalated_click")
                     raise CaptchaFailedError("滑块验证后再次升级为点选验证码，未能通过")
-                logger.info("[{}] 滑块验证通过（第 {} 次尝试）", context_tag or space_name, attempt)
+                self._log_detail_info("[{}] 滑块验证通过（第 {} 次尝试）", context_tag or space_name, attempt)
                 return True
 
             # 若有刷新按钮则点一下换新图再试
@@ -469,8 +536,11 @@ class CaptchaHandler:
         context_tag: str,
         *,
         allow_handoff: bool = True,
+        trace: dict[str, Any] | None = None,
     ) -> bool:
         """处理点选类验证码：题面图片 -> VLM 归一化坐标 -> CDP 真实鼠标点击 -> 复检。"""
+        if trace is not None and "点选" not in trace["kinds"]:
+            trace["kinds"].append("点选")
         tag = context_tag or space_name
         solver = self._get_click_solver()
         if not solver.is_configured:
@@ -481,6 +551,8 @@ class CaptchaHandler:
 
         for attempt in range(1, self._max_attempts + 1):
             instruction = str(info.get("instruction") or "").strip()
+            if trace is not None and instruction:
+                trace["instruction"] = instruction
             image = info.get("image") or {}
             if not (instruction and image.get("src")):
                 await self._save_failure_shot(client, space_name, page_label, f"{tag}_unrecognized")
@@ -491,7 +563,9 @@ class CaptchaHandler:
                 await self._save_failure_shot(client, space_name, page_label, f"{tag}_click_multiclick")
                 raise CaptchaFailedError(f"检测到多目标依次点选验证码，暂不支持自动求解: {instruction}")
 
-            logger.warning(
+            if trace is not None:
+                trace["attempts"] += 1
+            self._log_detail_warning(
                 "[{}] 点选验证码尝试 {}/{}: {}", tag, attempt, self._max_attempts, instruction
             )
             point = None
@@ -501,12 +575,12 @@ class CaptchaHandler:
                 mime = self._extract_data_url_mime(src)
                 point = await solver.solve(image_bytes, instruction, mime=mime)
             except VisionClickError as exc:
-                logger.warning("[{}] VLM 点选求解失败: {}", tag, exc)
+                self._log_detail_warning("[{}] VLM 点选求解失败: {}", tag, exc)
                 if not getattr(exc, "retryable", True):
                     await self._save_failure_shot(client, space_name, page_label, f"{tag}_click_vlm_fatal")
                     raise CaptchaFailedError(f"VLM 不可重试错误，终止点选尝试: {exc}") from exc
             except Exception as exc:
-                logger.warning("[{}] 题面图片读取或求解异常: {}", tag, exc)
+                self._log_detail_warning("[{}] 题面图片读取或求解异常: {}", tag, exc)
 
             if point is not None:
                 rect_x, rect_y = float(image["x"]), float(image["y"])
@@ -518,7 +592,7 @@ class CaptchaHandler:
                 click_y = rect_y + point.y_ratio * rect_h + random.uniform(-jitter_y, jitter_y)
                 click_x = min(max(click_x, rect_x + 2), rect_x + rect_w - 2)
                 click_y = min(max(click_y, rect_y + 2), rect_y + rect_h - 2)
-                logger.info(
+                self._log_detail_info(
                     "[{}] 点选落点 (x={:.1f}, y={:.1f}) ratio=({:.3f}, {:.3f}) 理由={}",
                     tag,
                     click_x,
@@ -538,13 +612,19 @@ class CaptchaHandler:
                 )
                 if slider_after and slider_after.get("present"):
                     if allow_handoff:
-                        logger.warning("[{}] 点选后切换为滑块验证码，转交滑块求解...", tag)
+                        self._log_detail_warning("[{}] 点选后切换为滑块验证码，转交滑块求解...", tag)
                         return await self._solve_slider(
-                            client, space_name, page_label, slider_after, context_tag, allow_handoff=False
+                            client,
+                            space_name,
+                            page_label,
+                            slider_after,
+                            context_tag,
+                            allow_handoff=False,
+                            trace=trace,
                         )
                     await self._save_failure_shot(client, space_name, page_label, f"{tag}_switched_slider")
                     raise CaptchaFailedError("点选验证后切换为滑块验证码，未能通过")
-                logger.info("[{}] 点选验证码通过（第 {} 次尝试）", tag, attempt)
+                self._log_detail_info("[{}] 点选验证码通过（第 {} 次尝试）", tag, attempt)
                 return True
 
             # 未通过：点刷新按钮换新题再试
@@ -566,13 +646,19 @@ class CaptchaHandler:
                 slider_after = await client.evaluate(space_name, _DETECT_SLIDER_JS, page=page_label)
                 if slider_after and slider_after.get("present"):
                     if allow_handoff:
-                        logger.warning("[{}] 刷新点选后切换为滑块验证码，转交滑块求解...", tag)
+                        self._log_detail_warning("[{}] 刷新点选后切换为滑块验证码，转交滑块求解...", tag)
                         return await self._solve_slider(
-                            client, space_name, page_label, slider_after, context_tag, allow_handoff=False
+                            client,
+                            space_name,
+                            page_label,
+                            slider_after,
+                            context_tag,
+                            allow_handoff=False,
+                            trace=trace,
                         )
                     await self._save_failure_shot(client, space_name, page_label, f"{tag}_refresh_slider")
                     raise CaptchaFailedError("点选刷新后切换为滑块验证码，未能通过")
-                logger.info("[{}] 刷新后验证码弹窗已消失（第 {} 次尝试）", tag, attempt)
+                self._log_detail_info("[{}] 刷新后验证码弹窗已消失（第 {} 次尝试）", tag, attempt)
                 return True
 
         await self._save_failure_shot(client, space_name, page_label, f"{tag}_click_failed")
@@ -609,6 +695,6 @@ class CaptchaHandler:
             safe_tag = "".join(c if c.isalnum() or c in "-_" else "_" for c in tag) or "captcha"
             shot_path = self._screenshot_dir / f"{safe_tag}.png"
             await client.screenshot(space_name, shot_path, page=page_label)
-            logger.warning("已留存验证码失败截图: {}", shot_path)
+            self._log_detail_warning("已留存验证码失败截图: {}", shot_path)
         except Exception as exc:
             logger.debug("留存验证码截图失败: {}", exc)
