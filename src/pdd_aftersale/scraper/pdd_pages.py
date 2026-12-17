@@ -615,6 +615,54 @@ class PddShopScraper:
                 const targetId = {aftersale_js};
                 const targetOrderId = {order_js};
 
+                // 仅按白名单投影 JSON 安全基本类型，防止 React Fiber 中循环引用/函数/DOM 导致 CDP 报 Object couldn't be returned by value
+                const toUrlList = (val) => {{
+                    if (!Array.isArray(val)) return [];
+                    const out = [];
+                    for (const item of val) {{
+                        if (typeof item === 'string' && item) {{
+                            out.push(item);
+                        }} else if (item && typeof item === 'object') {{
+                            const u = item.url || item.imageUrl || item.src;
+                            if (typeof u === 'string' && u) out.push(u);
+                        }}
+                    }}
+                    return out;
+                }};
+                const projectMmsNode = (node) => {{
+                    const d = node && typeof node.aftersaleDetail === 'object' ? node.aftersaleDetail : null;
+                    if (!d) return null;
+                    const imgs = node && typeof node.aftersaleImages === 'object' && node.aftersaleImages ? node.aftersaleImages : {{}};
+                    const rawFlows = Array.isArray(d.afterSalesFlows) ? d.afterSalesFlows : [];
+                    const flows = [];
+                    for (const f of rawFlows) {{
+                        if (!f || typeof f !== 'object') continue;
+                        const infoObj = f.info && typeof f.info === 'object' ? f.info : null;
+                        const desc = infoObj && typeof infoObj['问题描述为'] === 'string' ? infoObj['问题描述为'] : '';
+                        flows.push({{
+                            operateType: typeof f.operateType === 'number' ? f.operateType : null,
+                            operatorRole: typeof f.operatorRole === 'number' ? f.operatorRole : null,
+                            images: toUrlList(f.images),
+                            info: desc ? {{ '问题描述为': desc }} : {{}},
+                        }});
+                    }}
+                    return {{
+                        aftersaleDetail: {{
+                            id: d.id !== undefined && d.id !== null ? String(d.id) : '',
+                            orderSn: d.orderSn !== undefined && d.orderSn !== null ? String(d.orderSn) : '',
+                            goodsName: typeof d.goodsName === 'string' ? d.goodsName : '',
+                            questionRemarks: typeof d.questionRemarks === 'string' ? d.questionRemarks : '',
+                            images: toUrlList(d.images),
+                            afterSalesFlows: flows,
+                        }},
+                        aftersaleImages: {{
+                            afsApplyImages: toUrlList(imgs.afsApplyImages),
+                            chatImages: toUrlList(imgs.chatImages),
+                            flowImages: toUrlList(imgs.flowImages),
+                        }},
+                    }};
+                }};
+
                 // 1. 优先读取页面挂载的 window.__NEXT_DATA__ 结构化数据（排除空对象）
                 const nextNode = window.__NEXT_DATA__?.props?.pageProps?.mmsNodeData || null;
                 if (
@@ -624,7 +672,8 @@ class PddShopScraper:
                     Object.keys(nextNode.aftersaleDetail).length > 0 &&
                     nextNode.aftersaleDetail.id
                 ) {{
-                    return {{ source: 'next_data', mmsNode: nextNode }};
+                    const safeNext = projectMmsNode(nextNode);
+                    if (safeNext) return {{ source: 'next_data', mmsNode: safeNext }};
                 }}
 
                 // 2. 其次扫描 React Fiber 中由前端 CSR 异步拉取的 aftersaleDetail / aftersaleImages 状态
@@ -695,7 +744,8 @@ class PddShopScraper:
                 }};
                 const fiberNode = findInFiber();
                 if (fiberNode) {{
-                    return {{ source: 'react_fiber', mmsNode: fiberNode }};
+                    const safeFiber = projectMmsNode(fiberNode);
+                    if (safeFiber) return {{ source: 'react_fiber', mmsNode: safeFiber }};
                 }}
 
                 // 3. 兜底：从已渲染的页面 DOM 文本与图片节点严格提取
@@ -996,9 +1046,11 @@ class PddShopScraper:
                                 fiberMatched = true;
                                 fiberOrderSn = recOrderSn;
                                 fiberGoodsName = String(rec.goods_name || rec.goodsName || '').trim();
-                                fiberOutSkuSn = rec.out_sku_sn ?? rec.outSkuSn ?? null;
+                                const rawSku = rec.out_sku_sn ?? rec.outSkuSn ?? null;
+                                const rawGoods = rec.out_goods_sn ?? rec.outGoodsSn ?? null;
+                                fiberOutSkuSn = rawSku !== null ? String(rawSku) : null;
                                 fiberHasOutGoodsKey = ('out_goods_sn' in rec) || ('outGoodsSn' in rec);
-                                fiberOutGoodsSn = rec.out_goods_sn ?? rec.outGoodsSn ?? null;
+                                fiberOutGoodsSn = rawGoods !== null ? String(rawGoods) : null;
                                 break;
                             }}
                             fib = fib.return;
