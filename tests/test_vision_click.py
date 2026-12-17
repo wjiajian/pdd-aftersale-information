@@ -196,9 +196,9 @@ async def test_click_flow_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     assert types == ["mouseMoved", "mousePressed", "mouseReleased"]
     x = client.cdp_events[0]["params"]["x"]
     y = client.cdp_events[0]["params"]["y"]
-    # 落点应落在图片区域内、且靠近归一化坐标对应位置（允许 ±1% 抖动）
-    assert 314.0 + 0.37 * 273.0 - 4 <= x <= 314.0 + 0.37 * 273.0 + 4
-    assert 392.0 + 0.83 * 136.0 - 3 <= y <= 392.0 + 0.83 * 136.0 + 3
+    # 落点应落在图片区域内、且严格贴近归一化坐标对应位置（收窄抖动至 ±1px / ±0.4%）
+    assert abs(x - (314.0 + 0.37 * 273.0)) <= 1.05
+    assert abs(y - (392.0 + 0.83 * 136.0)) <= 1.05
     assert client.screenshots == []
 
 

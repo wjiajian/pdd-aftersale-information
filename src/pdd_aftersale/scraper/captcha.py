@@ -511,9 +511,11 @@ class CaptchaHandler:
             if point is not None:
                 rect_x, rect_y = float(image["x"]), float(image["y"])
                 rect_w, rect_h = float(image["width"]), float(image["height"])
-                # 少量随机抖动，模拟人手落点偏差，并限制在图片区域内
-                click_x = rect_x + point.x_ratio * rect_w + random.uniform(-0.01, 0.01) * rect_w
-                click_y = rect_y + point.y_ratio * rect_h + random.uniform(-0.01, 0.01) * rect_h
+                # 收窄随机抖动（上限 ±1px / ±0.4%），防止将小目标（如最小球体）抖出边界
+                jitter_x = min(1.0, rect_w * 0.004)
+                jitter_y = min(1.0, rect_h * 0.004)
+                click_x = rect_x + point.x_ratio * rect_w + random.uniform(-jitter_x, jitter_x)
+                click_y = rect_y + point.y_ratio * rect_h + random.uniform(-jitter_y, jitter_y)
                 click_x = min(max(click_x, rect_x + 2), rect_x + rect_w - 2)
                 click_y = min(max(click_y, rect_y + 2), rect_y + rect_h - 2)
                 logger.info(

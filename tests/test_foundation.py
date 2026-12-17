@@ -395,3 +395,68 @@ def test_settings_debug_switch_and_cli_merge(monkeypatch: pytest.MonkeyPatch) ->
     assert rc == 0
     assert captured == {"log_debug": True, "debug": True}
 
+
+@pytest.mark.asyncio
+async def test_click_query_button_recovers_from_overlay_intercept() -> None:
+    """模拟「新消息」浮层遮挡查询按钮：先清理浮层重试 click，仍被挡则回退 DOM click。"""
+    shop = ShopConfig(shop_id="663599807", shop_name="官方店", profile_id="Profile 2")
+
+    class _StubCaptcha:
+        def __init__(self) -> None:
+            self.checks = 0
+
+        async def handle_if_present(self, *args, **kwargs) -> bool:
+            self.checks += 1
+            return False
+
+    class _OverlayClient:
+        def __init__(self, fail_times: int) -> None:
+            self.fail_times = fail_times
+            self.click_calls = 0
+            self.eval_scripts: list[str] = []
+
+        async def click(self, space: str, selector: str, page: str = "p1", options=None) -> dict:
+            self.click_calls += 1
+            if self.click_calls <= self.fail_times:
+                raise RuntimeError(
+                    'page.click timed out after 3008ms: Locator css=button:has-text("查询") >> nth=0 '
+                    "matched 1 elements, but none can receive input; <div> intercepts pointer events"
+                )
+            return {"ok": True}
+
+        async def evaluate(self, space: str, expression: str, arg=None, page: str = "p1"):
+            self.eval_scripts.append(expression)
+            if "new_message_notice" in expression:
+                return {"clearedCount": 1, "cleared": [{"reason": "new_message_notice"}]}
+            if "btn.click()" in expression:
+                return True
+            return None
+
+    # 场景 1：首次被遮挡 -> 校验验证码 + 清理浮层 -> 二次 click 成功
+    c1 = _OverlayClient(fail_times=1)
+    cap1 = _StubCaptcha()
+    scraper1 = PddShopScraper(client=c1, shop=shop, captcha_handler=cap1)  # type: ignore[arg-type]
+    await scraper1._click_query_button("261216-0001")
+    assert c1.click_calls == 2
+    assert cap1.checks == 1
+    assert any("new_message_notice" in s for s in c1.eval_scripts)
+    assert not any("btn.click()" in s for s in c1.eval_scripts)
+
+    # 场景 2：清理后仍被遮挡 -> 再次核查验证码并回退 DOM btn.click()
+    c2 = _OverlayClient(fail_times=2)
+    cap2 = _StubCaptcha()
+    scraper2 = PddShopScraper(client=c2, shop=shop, captcha_handler=cap2)  # type: ignore[arg-type]
+    await scraper2._click_query_button("261216-0002")
+    assert c2.click_calls == 2
+    assert cap2.checks == 2
+    assert any("btn.click()" in s for s in c2.eval_scripts)
+
+    # 场景 3：非遮挡类异常应原样抛出，不误吞
+    class _OtherErrClient(_OverlayClient):
+        async def click(self, space: str, selector: str, page: str = "p1", options=None) -> dict:
+            raise RuntimeError("Target closed")
+
+    scraper3 = PddShopScraper(client=_OtherErrClient(0), shop=shop, captcha_handler=_StubCaptcha())  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="Target closed"):
+        await scraper3._click_query_button("261216-0003")
+
