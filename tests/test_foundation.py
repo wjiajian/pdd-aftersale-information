@@ -17,9 +17,11 @@ from pdd_aftersale.notify.feishu import FeishuNotifier
 from pdd_aftersale.scraper.pdd_pages import (
     PageElementCheckError,
     PddShopScraper,
+    SilentRateLimitError,
     clean_aftersale_text,
     filter_aftersale_images,
     parse_aftersale_ssr_html,
+    parse_aftersale_tab_dom_payload,
     parse_hover_codes,
 )
 
@@ -459,4 +461,182 @@ async def test_click_query_button_recovers_from_overlay_intercept() -> None:
     scraper3 = PddShopScraper(client=_OtherErrClient(0), shop=shop, captcha_handler=_StubCaptcha())  # type: ignore[arg-type]
     with pytest.raises(RuntimeError, match="Target closed"):
         await scraper3._click_query_button("261216-0003")
+
+
+def test_parse_aftersale_tab_dom_payload_strict_checks() -> None:
+    res = parse_aftersale_tab_dom_payload(
+        {
+            "ready": True,
+            "aftersaleType": "仅退款",
+            "aftersaleId": "24613264432898",
+            "hasExpectedId": True,
+            "orderId": "261212-614025193800282",
+            "explanation": "尺码不合适",
+            "images": [
+                "https://t16img.yangkeduo.com/mms_static/icon.png",
+                "https://pfs.pinduoduo.com/aftersales-media-private/proof.jpeg",
+            ],
+            "goodsName": "KK树儿童帽子",
+        },
+        expected_aftersale_id="24613264432898",
+        expected_order_id="261212-614025193800282",
+    )
+    assert res.aftersale_information == "尺码不合适"
+    assert res.aftersale_images == ["https://pfs.pinduoduo.com/aftersales-media-private/proof.jpeg"]
+    assert res.goods_name == "KK树儿童帽子"
+
+    # 未就绪或单号不匹配必须严格报错，绝不静默写空
+    with pytest.raises(PageElementCheckError, match="未渲染完成"):
+        parse_aftersale_tab_dom_payload({"ready": False}, "24613264432898")
+    with pytest.raises(PageElementCheckError, match="单号校验不匹配"):
+        parse_aftersale_tab_dom_payload(
+            {"ready": True, "aftersaleId": "999999999", "hasExpectedId": False},
+            "24613264432898",
+        )
+    with pytest.raises(PageElementCheckError, match="订单号校验不匹配"):
+        parse_aftersale_tab_dom_payload(
+            {
+                "ready": True,
+                "aftersaleId": "24613264432898",
+                "hasExpectedId": True,
+                "orderId": "261212-000000000000000",
+            },
+            "24613264432898",
+            "261212-614025193800282",
+        )
+
+
+@pytest.mark.asyncio
+async def test_fetch_aftersale_detail_csr_fallback_avoids_false_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证 SSR page_fetch 返回空 aftersaleDetail 时，临时页正常渲染不再误报静默频控。"""
+    import json
+    import pdd_aftersale.scraper.pdd_pages as pages_mod
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(pages_mod.asyncio, "sleep", fake_sleep)
+
+    shop = ShopConfig(shop_id="663599807", shop_name="官方店", profile_id="Profile 2")
+    empty_ssr_html = (
+        '<html><script id="__NEXT_DATA__" type="application/json">'
+        '{"props":{"pageProps":{"mmsNodeData":{"aftersaleDetail":null}}}}'
+        "</script></html>"
+    )
+    full_mms_node = {
+        "aftersaleDetail": {
+            "id": 24613264432898,
+            "orderSn": "261212-614025193800282",
+            "goodsName": "苹果圆圆,XS",
+            "questionRemarks": "不想买了",
+            "images": ["https://pfs.pinduoduo.com/aftersales-media-private/a.jpeg"],
+        },
+        "aftersaleImages": {"chatImages": []},
+    }
+    full_ssr_html = (
+        '<html><script id="__NEXT_DATA__" type="application/json">'
+        f"{json.dumps({'props': {'pageProps': {'mmsNodeData': full_mms_node}}}, ensure_ascii=False)}"
+        "</script></html>"
+    )
+
+    class _NoCaptcha:
+        async def handle_if_present(self, *args, **kwargs) -> bool:
+            return False
+
+    class _TabClient:
+        def __init__(self, fetch_bodies: list[str], tab_ready: bool, tab_extract: dict | None) -> None:
+            self._fetch_bodies = list(fetch_bodies)
+            self._tab_ready = tab_ready
+            self._tab_extract = tab_extract
+            self.fetch_calls = 0
+            self.closed_pages: list[str] = []
+
+        async def page_fetch(self, space: str, path: str, options=None, page: str = "p1") -> dict:
+            self.fetch_calls += 1
+            body = self._fetch_bodies.pop(0) if self._fetch_bodies else empty_ssr_html
+            return {"status": 200, "url": f"https://mms.pinduoduo.com{path}", "body": body}
+
+        async def new_page(self, space: str) -> dict:
+            return {"label": "p2"}
+
+        async def goto(self, space: str, url: str, page: str = "p1", options=None) -> dict:
+            return {"url": url}
+
+        async def url(self, space: str, page: str = "p1") -> str:
+            return "https://mms.pinduoduo.com/aftersales-ssr/detail?id=24613264432898"
+
+        async def evaluate(self, space: str, expression: str, arg=None, page: str = "p1"):
+            if "findInFiber" in expression:
+                return self._tab_extract
+            return self._tab_ready
+
+        async def close_page(self, space: str, page: str) -> dict:
+            self.closed_pages.append(page)
+            return {"ok": True}
+
+        async def minimize_window(self, space: str, page: str = "p1") -> dict:
+            return {"ok": True}
+
+    # 场景 1：临时页通过 React Fiber 直接提取到结构化数据 -> 直接返回，无需二次 fetch，不报静默频控
+    c1 = _TabClient(
+        fetch_bodies=[empty_ssr_html],
+        tab_ready=True,
+        tab_extract={"source": "react_fiber", "mmsNode": full_mms_node},
+    )
+    s1 = PddShopScraper(client=c1, shop=shop, captcha_handler=_NoCaptcha(), debug=True)  # type: ignore[arg-type]
+    r1 = await s1.fetch_aftersale_detail("24613264432898", "261212-614025193800282")
+    assert r1.aftersale_information == "不想买了"
+    assert r1.aftersale_images == ["https://pfs.pinduoduo.com/aftersales-media-private/a.jpeg"]
+    assert c1.fetch_calls == 1
+    assert c1.closed_pages == ["p2"]
+
+    # 场景 2：两次 SSR fetch 均降级为空，但临时页 CSR 正常渲染（如「仅退款」DOM）-> 回退使用 DOM 兜底结果
+    c2 = _TabClient(
+        fetch_bodies=[empty_ssr_html, empty_ssr_html],
+        tab_ready=True,
+        tab_extract={
+            "source": "dom",
+            "dom": {
+                "ready": True,
+                "aftersaleType": "仅退款",
+                "aftersaleId": "24613264432898",
+                "hasExpectedId": True,
+                "orderId": "261212-614025193800282",
+                "explanation": "拍错了",
+                "images": ["https://chat-img.pddugc.com/chat-pic-mall-user-v1/c.jpeg"],
+                "goodsName": "",
+            },
+        },
+    )
+    s2 = PddShopScraper(client=c2, shop=shop, captcha_handler=_NoCaptcha(), debug=True)  # type: ignore[arg-type]
+    r2 = await s2.fetch_aftersale_detail("24613264432898", "261212-614025193800282")
+    assert r2.aftersale_information == "拍错了"
+    assert r2.aftersale_images == ["https://chat-img.pddugc.com/chat-pic-mall-user-v1/c.jpeg"]
+    assert c2.fetch_calls == 2
+
+    # 场景 3：二次 SSR fetch 恢复正常时优先使用精确 SSR JSON
+    c3 = _TabClient(
+        fetch_bodies=[empty_ssr_html, full_ssr_html],
+        tab_ready=True,
+        tab_extract={"source": "dom", "dom": {"ready": True, "aftersaleId": "24613264432898", "hasExpectedId": True, "explanation": "", "images": []}},
+    )
+    s3 = PddShopScraper(client=c3, shop=shop, captcha_handler=_NoCaptcha(), debug=True)  # type: ignore[arg-type]
+    r3 = await s3.fetch_aftersale_detail("24613264432898", "261212-614025193800282")
+    assert r3.aftersale_information == "不想买了"
+    assert c3.fetch_calls == 2
+
+    # 场景 4：临时页既无验证码也未渲染完成（真正静默频控）-> 仍正确抛出 SilentRateLimitError
+    now_holder = [0.0]
+
+    def fake_monotonic() -> float:
+        now_holder[0] += 5.0
+        return now_holder[0]
+
+    monkeypatch.setattr(pages_mod.time, "monotonic", fake_monotonic)
+    c4 = _TabClient(fetch_bodies=[empty_ssr_html], tab_ready=False, tab_extract=None)
+    s4 = PddShopScraper(client=c4, shop=shop, captcha_handler=_NoCaptcha(), debug=True)  # type: ignore[arg-type]
+    with pytest.raises(SilentRateLimitError):
+        await s4.fetch_aftersale_detail("24613264432898", "261212-614025193800282")
 

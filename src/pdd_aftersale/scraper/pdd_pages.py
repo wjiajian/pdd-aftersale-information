@@ -109,18 +109,12 @@ def filter_aftersale_images(urls: list[str]) -> list[str]:
     return cleaned
 
 
-def parse_aftersale_ssr_html(
-    html: str,
+def parse_aftersale_mms_node_data(
+    mms_node: dict[str, Any],
     expected_aftersale_id: str | None = None,
     expected_order_id: str | None = None,
 ) -> AftersaleDetailResult:
-    """从 /aftersales-ssr/detail 返回的 SSR HTML 中严格解析 __NEXT_DATA__ 结构化售后信息。"""
-    match = _NEXT_DATA_RE.search(html)
-    if not match:
-        raise PageElementCheckError("售后详情 SSR 响应中未找到 __NEXT_DATA__ 数据块（可能触发风控或页面改版）")
-
-    payload = json.loads(match.group(1))
-    mms_node = payload.get("props", {}).get("pageProps", {}).get("mmsNodeData", {})
+    """从 mmsNodeData（SSR __NEXT_DATA__ 或浏览器端 React/CSR 状态）严格解析售后信息。"""
     detail = mms_node.get("aftersaleDetail")
     images_node = mms_node.get("aftersaleImages") or {}
 
@@ -182,6 +176,67 @@ def parse_aftersale_ssr_html(
 
     cleaned_imgs = filter_aftersale_images(raw_imgs)
     goods_name = str(detail.get("goodsName") or "").strip()
+
+    return AftersaleDetailResult(
+        aftersale_information=explanation,
+        aftersale_images=cleaned_imgs,
+        goods_name=goods_name,
+        found=True,
+    )
+
+
+def parse_aftersale_ssr_html(
+    html: str,
+    expected_aftersale_id: str | None = None,
+    expected_order_id: str | None = None,
+) -> AftersaleDetailResult:
+    """从 /aftersales-ssr/detail 返回的 SSR HTML 中严格解析 __NEXT_DATA__ 结构化售后信息。"""
+    match = _NEXT_DATA_RE.search(html)
+    if not match:
+        raise PageElementCheckError("售后详情 SSR 响应中未找到 __NEXT_DATA__ 数据块（可能触发风控或页面改版）")
+
+    payload = json.loads(match.group(1))
+    mms_node = payload.get("props", {}).get("pageProps", {}).get("mmsNodeData", {})
+    if not isinstance(mms_node, dict):
+        mms_node = {}
+    return parse_aftersale_mms_node_data(
+        mms_node,
+        expected_aftersale_id=expected_aftersale_id,
+        expected_order_id=expected_order_id,
+    )
+
+
+def parse_aftersale_tab_dom_payload(
+    payload: dict[str, Any],
+    expected_aftersale_id: str,
+    expected_order_id: str = "",
+) -> AftersaleDetailResult:
+    """从已渲染完成的临时浏览器页 DOM 快照中严格校验并提取售后数据。"""
+    if not isinstance(payload, dict) or not payload.get("ready"):
+        raise PageElementCheckError(
+            f"临时售后页未渲染完成 (expected_aftersale_id={expected_aftersale_id})"
+        )
+
+    actual_aftersale_id = str(payload.get("aftersaleId") or "").strip()
+    if actual_aftersale_id and actual_aftersale_id != expected_aftersale_id:
+        raise PageElementCheckError(
+            f"临时售后页单号校验不匹配: expected={expected_aftersale_id}, actual={actual_aftersale_id}"
+        )
+    if not actual_aftersale_id and not payload.get("hasExpectedId"):
+        raise PageElementCheckError(
+            f"临时售后页未匹配到目标售后编码 (expected_aftersale_id={expected_aftersale_id})"
+        )
+
+    actual_order_id = str(payload.get("orderId") or "").strip()
+    if expected_order_id and actual_order_id and actual_order_id != expected_order_id:
+        raise PageElementCheckError(
+            f"临时售后页订单号校验不匹配: expected={expected_order_id}, actual={actual_order_id}"
+        )
+
+    explanation = clean_aftersale_text(str(payload.get("explanation") or ""))
+    raw_imgs = payload.get("images") or []
+    cleaned_imgs = filter_aftersale_images([str(u) for u in raw_imgs if isinstance(u, str)])
+    goods_name = str(payload.get("goodsName") or "").strip()
 
     return AftersaleDetailResult(
         aftersale_information=explanation,
@@ -342,11 +397,12 @@ class PddShopScraper:
         )
 
     async def fetch_aftersale_detail(self, aftersale_id: str, order_id: str = "") -> AftersaleDetailResult:
-        """通过 page.fetch() 直取售后详情 SSR 页面；若触发滑块风控（aftersaleDetail=null），
-        自动临时打开详情页过掉滑块后再重试拉取，绝不静默写空。"""
+        """通过 page.fetch() 直取售后详情 SSR 页面；若 SSR 缺少 aftersaleDetail（触发验证码或 CSR 降级），
+        自动临时打开真实详情页过检并在页面正常渲染时直接提取数据，避免误报静默频控且绝不静默写空。"""
         if not order_id:
             raise PageElementCheckError(f"缺少 order_id，无法直取售后详情 SSR (aftersale={aftersale_id})")
 
+        dom_fallback_result: AftersaleDetailResult | None = None
         for attempt in range(2):
             path = AFTERSALE_DETAIL_PATH_TPL.format(aftersale_id=aftersale_id, order_id=order_id)
             resp = await self._client.page_fetch(
@@ -378,27 +434,239 @@ class PddShopScraper:
                 if "缺少 aftersaleDetail" in str(exc):
                     if attempt == 0:
                         logger.warning(
-                            "[{}] 售后详情 SSR 触发风控/滑块 ({}), 自动打开临时页探测滑块或静默频控...",
+                            "[{}] 售后详情 SSR 缺少 aftersaleDetail ({}), 自动打开临时页探测验证码或 CSR 渲染...",
                             self._shop.shop_name,
                             aftersale_id,
                         )
-                        solved = await self._solve_aftersale_captcha_via_tab(aftersale_id, order_id)
-                        if solved:
+                        tab_ok, structured_res, dom_res = await self._probe_aftersale_via_tab(
+                            aftersale_id, order_id
+                        )
+                        # 若临时页已拿到完整的结构化 aftersaleDetail（__NEXT_DATA__ 或 React Fiber），直接返回
+                        if structured_res is not None:
+                            logger.info(
+                                "[{}] 临时页已获取完整结构化售后详情 ({}), 跳过二次 SSR fetch",
+                                self._shop.shop_name,
+                                aftersale_id,
+                            )
+                            return structured_res
+                        dom_fallback_result = dom_res
+                        if tab_ok:
                             await asyncio.sleep(0.8)
                             continue
-                    # 临时页既未弹出需人工处理的验证码也未自动恢复 -> 判定为服务端静默频控，交由上层退避冷却
+                    # 二次 page_fetch 仍被 SSR 降级，但临时浏览器页已正常渲染并校单通过 -> 复用临时页 DOM 提取结果
+                    if dom_fallback_result is not None:
+                        logger.info(
+                            "[{}] SSR fetch 降级无 aftersaleDetail，已回退使用临时页 CSR 渲染结果 ({})",
+                            self._shop.shop_name,
+                            aftersale_id,
+                        )
+                        return dom_fallback_result
+                    # 临时页既未弹出验证码也未正常渲染 -> 判定为服务端静默频控，交由上层退避冷却
                     raise SilentRateLimitError(
                         f"售后详情触发服务端静默频控 (aftersale={aftersale_id})"
                     ) from exc
                 raise
 
-        raise SilentRateLimitError(f"售后详情滑块自愈后仍处于频控冷却期 (aftersale={aftersale_id})")
+        if dom_fallback_result is not None:
+            return dom_fallback_result
+        raise SilentRateLimitError(f"售后详情自愈后仍处于频控冷却期 (aftersale={aftersale_id})")
 
-    async def _solve_aftersale_captcha_via_tab(self, aftersale_id: str, order_id: str) -> bool:
-        """临时打开售后详情页触发拼多多真实滑块弹窗，通过 ddddocr 自动过检后关闭临时页。"""
+    async def _extract_aftersale_from_tab(
+        self,
+        temp_label: str,
+        aftersale_id: str,
+        order_id: str,
+    ) -> tuple[AftersaleDetailResult | None, AftersaleDetailResult | None]:
+        """从已渲染的临时售后页提取数据，返回 (结构化结果, DOM 兜底结果)。"""
+        aftersale_js = json.dumps(aftersale_id)
+        order_js = json.dumps(order_id)
+        extracted = await self._client.evaluate(
+            self._space_name,
+            f"""(() => {{
+                const targetId = {aftersale_js};
+                const targetOrderId = {order_js};
+
+                // 1. 优先读取页面挂载的 window.__NEXT_DATA__ 结构化数据（排除空对象）
+                const nextNode = window.__NEXT_DATA__?.props?.pageProps?.mmsNodeData || null;
+                if (
+                    nextNode &&
+                    nextNode.aftersaleDetail &&
+                    typeof nextNode.aftersaleDetail === 'object' &&
+                    Object.keys(nextNode.aftersaleDetail).length > 0 &&
+                    nextNode.aftersaleDetail.id
+                ) {{
+                    return {{ source: 'next_data', mmsNode: nextNode }};
+                }}
+
+                // 2. 其次扫描 React Fiber 中由前端 CSR 异步拉取的 aftersaleDetail / aftersaleImages 状态
+                const findInFiber = () => {{
+                    const roots = [
+                        document.getElementById('__next'),
+                        document.querySelector('main'),
+                        document.body,
+                    ].filter(Boolean);
+                    const visited = new Set();
+                    const queue = [];
+                    for (const el of roots) {{
+                        const fk = Object.keys(el).find(
+                            k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')
+                        );
+                        if (fk && el[fk]) queue.push(el[fk]);
+                    }}
+                    let steps = 0;
+                    let foundDetail = null;
+                    let foundImages = null;
+                    const inspectObj = (obj, depth) => {{
+                        if (!obj || typeof obj !== 'object' || depth > 3) return;
+                        if (obj.aftersaleDetail && typeof obj.aftersaleDetail === 'object' && obj.aftersaleDetail.id) {{
+                            foundDetail = obj.aftersaleDetail;
+                            if (obj.aftersaleImages && typeof obj.aftersaleImages === 'object') {{
+                                foundImages = obj.aftersaleImages;
+                            }}
+                            return;
+                        }}
+                        if (
+                            obj.id !== undefined &&
+                            String(obj.id).trim() === targetId &&
+                            ('questionRemarks' in obj || 'afterSalesFlows' in obj || 'orderSn' in obj)
+                        ) {{
+                            foundDetail = obj;
+                            return;
+                        }}
+                        if (
+                            !foundImages &&
+                            ('chatImages' in obj || 'afsApplyImages' in obj || 'flowImages' in obj)
+                        ) {{
+                            foundImages = obj;
+                        }}
+                    }};
+                    while (queue.length > 0 && steps < 400 && !foundDetail) {{
+                        const fib = queue.shift();
+                        if (!fib || visited.has(fib)) continue;
+                        visited.add(fib);
+                        steps += 1;
+                        inspectObj(fib.memoizedProps, 0);
+                        let st = fib.memoizedState;
+                        let sCount = 0;
+                        while (st && sCount < 12 && !foundDetail) {{
+                            inspectObj(st.memoizedState, 0);
+                            if (st.memoizedState && typeof st.memoizedState === 'object') {{
+                                inspectObj(st.memoizedState.current, 1);
+                            }}
+                            st = st.next;
+                            sCount += 1;
+                        }}
+                        if (fib.child) queue.push(fib.child);
+                        if (fib.sibling) queue.push(fib.sibling);
+                    }}
+                    if (foundDetail) {{
+                        return {{ aftersaleDetail: foundDetail, aftersaleImages: foundImages || {{}} }};
+                    }}
+                    return null;
+                }};
+                const fiberNode = findInFiber();
+                if (fiberNode) {{
+                    return {{ source: 'react_fiber', mmsNode: fiberNode }};
+                }}
+
+                // 3. 兜底：从已渲染的页面 DOM 文本与图片节点严格提取
+                const bodyText = document.body.innerText || '';
+                const mType = bodyText.match(/售后类型[：:]\\s*([^\\r\\n]+)/);
+                const aftersaleType = mType ? mType[1].trim() : '';
+                const invalidTypePrefixes = ['申请原因', '发货物流', '发货快递', '订单编号', '售后状态'];
+                const ready = Boolean(
+                    aftersaleType &&
+                    aftersaleType !== '-' &&
+                    aftersaleType !== '--' &&
+                    !invalidTypePrefixes.some(p => aftersaleType.startsWith(p))
+                );
+                const mId = bodyText.match(/售后编码[：:]\\s*(\\d+)/);
+                const mOrder = bodyText.match(/订单编号[：:]\\s*([0-9-]+)/);
+
+                let explanation = '';
+                const labelRes = [
+                    /问题描述为[：:]\\s*([^\\r\\n]+)/,
+                    /(?:售后说明|申请说明|问题描述|退款说明)[：:]\\s*([^\\r\\n]+)/,
+                ];
+                const invalidDescPrefixes = ['发货物流', '发货快递', '消费者与商家', '订单编号', '申请原因', '售后类型'];
+                for (const re of labelRes) {{
+                    const m = bodyText.match(re);
+                    if (m) {{
+                        const cand = m[1].trim();
+                        if (cand && !invalidDescPrefixes.some(p => cand.startsWith(p))) {{
+                            explanation = cand;
+                            break;
+                        }}
+                    }}
+                }}
+
+                const images = [...document.querySelectorAll('img')]
+                    .map(img => img.currentSrc || img.src || '')
+                    .filter(Boolean);
+
+                return {{
+                    source: 'dom',
+                    dom: {{
+                        ready,
+                        aftersaleType,
+                        aftersaleId: mId ? mId[1].trim() : '',
+                        hasExpectedId: bodyText.includes(targetId),
+                        orderId: mOrder ? mOrder[1].trim() : '',
+                        explanation,
+                        images,
+                        goodsName: '',
+                    }},
+                }};
+            }})()""",
+            page=temp_label,
+        )
+
+        if not isinstance(extracted, dict):
+            return None, None
+
+        source = extracted.get("source")
+        if source in ("next_data", "react_fiber") and isinstance(extracted.get("mmsNode"), dict):
+            try:
+                structured = parse_aftersale_mms_node_data(
+                    extracted["mmsNode"],
+                    expected_aftersale_id=aftersale_id,
+                    expected_order_id=order_id,
+                )
+                return structured, None
+            except PageElementCheckError as exc:
+                logger.debug(
+                    "[{}] 临时页 {} 结构化解析未通过，降级检查 DOM: {}",
+                    self._shop.shop_name,
+                    source,
+                    exc,
+                )
+
+        if source == "dom" and isinstance(extracted.get("dom"), dict):
+            try:
+                dom_res = parse_aftersale_tab_dom_payload(
+                    extracted["dom"],
+                    expected_aftersale_id=aftersale_id,
+                    expected_order_id=order_id,
+                )
+                return None, dom_res
+            except PageElementCheckError as exc:
+                logger.debug(
+                    "[{}] 临时页 DOM 兜底校验未通过: {}", self._shop.shop_name, exc
+                )
+        return None, None
+
+    async def _probe_aftersale_via_tab(
+        self, aftersale_id: str, order_id: str
+    ) -> tuple[bool, AftersaleDetailResult | None, AftersaleDetailResult | None]:
+        """临时打开售后详情页：探测并求解验证码，或等待任意售后类型正常渲染后提取数据。
+
+        Returns:
+            (tab_ok, structured_result, dom_fallback_result)
+        """
         detail_url = f"https://mms.pinduoduo.com{AFTERSALE_DETAIL_PATH_TPL.format(aftersale_id=aftersale_id, order_id=order_id)}"
         tab = await self._client.new_page(self._space_name)
         temp_label = str(tab["label"])
+        aftersale_js = json.dumps(aftersale_id)
         try:
             await self._client.goto(
                 self._space_name,
@@ -408,40 +676,72 @@ class PddShopScraper:
             )
             await self._ensure_logged_in(temp_label)
 
-            # 等待滑块弹窗或正常售后类型数据出现（最多 8 秒）
+            # 等待验证码弹窗或正常售后详情渲染出现（最多 8 秒）
             deadline = time.monotonic() + 8.0
+            captcha_solved = False
+            captcha_grace_deadline: float | None = None
             while time.monotonic() < deadline:
-                solved = await self._captcha.handle_if_present(
-                    self._client,
-                    self._space_name,
-                    temp_label,
-                    f"{self._shop.shop_id}_as_captcha_{aftersale_id}",
-                )
-                if solved:
-                    return True
-                # 若页面已自动渲染出售后类型（说明风控已自行解除）
+                if not captcha_solved:
+                    solved = await self._captcha.handle_if_present(
+                        self._client,
+                        self._space_name,
+                        temp_label,
+                        f"{self._shop.shop_id}_as_captcha_{aftersale_id}",
+                    )
+                    if solved:
+                        captcha_solved = True
+                        # 验证码通过后给页面最多 2.5 秒完成 CSR 渲染，便于顺带提取或确认已解除风控
+                        captcha_grace_deadline = min(deadline, time.monotonic() + 2.5)
+                        await asyncio.sleep(0.5)
+
                 ready = await self._client.evaluate(
                     self._space_name,
-                    r"""(() => {
+                    f"""(() => {{
+                        const targetId = {aftersale_js};
+                        const nextDetail = window.__NEXT_DATA__?.props?.pageProps?.mmsNodeData?.aftersaleDetail;
+                        if (nextDetail && typeof nextDetail === 'object' && String(nextDetail.id || '').trim() === targetId) {{
+                            return true;
+                        }}
                         const t = document.body.innerText || '';
-                        return t.includes('售后类型：\n退') || t.includes('售后类型：退');
-                    })()""",
+                        const mType = t.match(/售后类型[：:]\\s*([^\\r\\n]+)/);
+                        const aftersaleType = mType ? mType[1].trim() : '';
+                        const invalidPrefixes = ['申请原因', '发货物流', '发货快递', '订单编号', '售后状态'];
+                        const hasValidType = Boolean(
+                            aftersaleType &&
+                            aftersaleType !== '-' &&
+                            aftersaleType !== '--' &&
+                            !invalidPrefixes.some(p => aftersaleType.startsWith(p))
+                        );
+                        return hasValidType && t.includes(targetId);
+                    }})()""",
                     page=temp_label,
                 )
                 if ready:
-                    return True
+                    # 稍等片刻让协商详情/聊天图等异步子区块稳定后再读取
+                    await asyncio.sleep(0.3)
+                    structured_res, dom_res = await self._extract_aftersale_from_tab(
+                        temp_label, aftersale_id, order_id
+                    )
+                    return True, structured_res, dom_res
+                if captcha_solved and captcha_grace_deadline is not None and time.monotonic() >= captcha_grace_deadline:
+                    return True, None, None
                 await asyncio.sleep(0.4)
-            return False
+            return captcha_solved, None, None
         finally:
             try:
                 await self._client.close_page(self._space_name, temp_label)
             except Exception as exc:
-                logger.debug("[{}] 关闭临时滑块页失败: {}", self._shop.shop_name, exc)
+                logger.debug("[{}] 关闭临时售后页失败: {}", self._shop.shop_name, exc)
             if not self._debug:
                 try:
                     await self._client.minimize_window(self._space_name, page=self._order_page)
                 except Exception:
                     pass
+
+    async def _solve_aftersale_captcha_via_tab(self, aftersale_id: str, order_id: str) -> bool:
+        """向后兼容封装：仅返回临时页是否过检或正常渲染。"""
+        ok, _, _ = await self._probe_aftersale_via_tab(aftersale_id, order_id)
+        return ok
 
     async def fetch_order_product_info(
         self,
