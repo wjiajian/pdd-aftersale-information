@@ -1,0 +1,373 @@
+"""基础模块单元测试：滑块识别与轨迹、SSH 严格公钥校验、飞书告警去重与签名。"""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import asyncssh
+import pytest
+from PIL import Image, ImageDraw
+
+from pdd_aftersale.browser.slider import SliderSolver
+from pdd_aftersale.config import Settings, ShopConfig
+from pdd_aftersale.db.repository import ScrapedAftersaleData
+from pdd_aftersale.db.tunnel import _load_trusted_host_keys
+from pdd_aftersale.notify.feishu import FeishuNotifier
+from pdd_aftersale.scraper.pdd_pages import (
+    PageElementCheckError,
+    PddShopScraper,
+    clean_aftersale_text,
+    filter_aftersale_images,
+    parse_aftersale_ssr_html,
+    parse_hover_codes,
+)
+
+
+def _make_synthetic_slider_pair(gap_x: int = 135) -> tuple[bytes, bytes]:
+    """构造带明显独特拼图轮廓的滑块图与背景缺口图，验证 ddddocr.slide_match 精度。"""
+    bg = Image.new("RGB", (320, 160), (240, 244, 248))
+    draw = ImageDraw.Draw(bg)
+
+    gap_y = 48
+    # 独特拼图多边形（带凸耳）
+    poly_rel = [
+        (0, 10),
+        (16, 10),
+        (20, 0),
+        (32, 0),
+        (36, 10),
+        (48, 10),
+        (48, 22),
+        (56, 26),
+        (56, 38),
+        (48, 42),
+        (48, 54),
+        (0, 54),
+    ]
+    poly_bg = [(gap_x + x, gap_y + y) for x, y in poly_rel]
+    draw.polygon(poly_bg, fill=(45, 50, 60), outline=(10, 10, 10))
+
+    slider = Image.new("RGB", (58, 56), (240, 244, 248))
+    s_draw = ImageDraw.Draw(slider)
+    s_draw.polygon(poly_rel, fill=(45, 50, 60), outline=(10, 10, 10))
+
+    bg_buf = io.BytesIO()
+    bg.save(bg_buf, format="PNG")
+    slider_buf = io.BytesIO()
+    slider.save(slider_buf, format="PNG")
+    return slider_buf.getvalue(), bg_buf.getvalue()
+
+
+def test_slider_solver_match_and_track() -> None:
+    solver = SliderSolver()
+    slider_bytes, bg_bytes = _make_synthetic_slider_pair(gap_x=135)
+
+    offset_raw = solver.match_offset(slider_bytes, bg_bytes, simple_target=True)
+    assert 120 <= offset_raw <= 150
+
+    # 验证 CSS 缩放换算（自然宽 320px，页面渲染宽 160px -> 偏移减半）
+    offset_css = solver.match_offset(
+        slider_bytes, bg_bytes, rendered_bg_width=160.0, simple_target=True
+    )
+    assert abs(offset_css - offset_raw * 0.5) < 0.01
+
+    track = solver.build_human_track(start_x=20.0, start_y=50.0, distance_x=offset_css)
+    assert len(track) >= 18
+    assert abs(track[-1].x - (20.0 + offset_css)) < 0.5
+    assert all(pt.delay_ms >= 8 for pt in track)
+
+
+def test_ssh_known_hosts_strict_verification(tmp_path: Path) -> None:
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    pub_line = key.export_public_key().decode("ascii").strip()
+    kh_file = tmp_path / "known_hosts"
+    kh_file.write_text(f"14.103.52.197 {pub_line}\n", encoding="utf-8")
+
+    # 匹配的主机与 ssh-ed25519 密钥应成功加载
+    matched = _load_trusted_host_keys(str(kh_file), "14.103.52.197", 22, "ssh-ed25519")
+    assert len(matched) == 1
+    assert matched[0].get_algorithm() == "ssh-ed25519"
+
+    # 未信任主机必须直接报错拒绝
+    with pytest.raises(RuntimeError, match="受信任公钥"):
+        _load_trusted_host_keys(str(kh_file), "1.2.3.4", 22, "ssh-ed25519")
+
+    # 密钥算法不匹配必须报错拒绝
+    with pytest.raises(RuntimeError, match="受信任公钥"):
+        _load_trusted_host_keys(str(kh_file), "14.103.52.197", 22, "ssh-rsa")
+
+
+@pytest.mark.asyncio
+async def test_feishu_sign_and_dedup(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = Settings(
+        FEISHU_WEBHOOK_URL="https://open.feishu.cn/open-apis/bot/v2/hook/test",
+        FEISHU_WEBHOOK_SECRET="secret_key",
+        FEISHU_ALERT_ENABLED=True,
+    )
+    notifier = FeishuNotifier(settings)
+    sig = notifier._build_sign(1700000000)
+    assert isinstance(sig, str) and len(sig) > 20
+
+    sent_payloads: list[dict] = []
+
+    class DummyResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"code": 0}
+
+    class DummyClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            pass
+
+        async def post(self, url: str, json: dict):
+            sent_payloads.append(json)
+            return DummyResp()
+
+    monkeypatch.setattr("pdd_aftersale.notify.feishu.httpx.AsyncClient", DummyClient)
+
+    ok1 = await notifier.send_alert("登录失效", "店铺1需要扫码", dedup_key="shop_01:login")
+    ok2 = await notifier.send_alert("登录失效", "店铺1需要扫码", dedup_key="shop_01:login")
+    assert ok1 is True
+    assert ok2 is False
+    assert len(sent_payloads) == 1
+    assert "sign" in sent_payloads[0]
+
+
+def test_pdd_parsers_and_json_image_serialization() -> None:
+    sku, item = parse_hover_codes("规格编码:\n6941716598136 \n商品编码:\nKQ25115")
+    assert sku == "6941716598136"
+    assert item == "KQ25115"
+
+    # 验证多货号套装（中间含空格）不会被截断
+    sku2, item2 = parse_hover_codes("规格编码:\nKK202500961 \n商品编码:\nKQ25087 KQ25124 KQ25125")
+    assert sku2 == "KK202500961"
+    assert item2 == "KQ25087 KQ25124 KQ25125"
+
+    assert clean_aftersale_text("  不想要了 ") == "不想要了"
+    assert clean_aftersale_text("-") == ""
+    assert clean_aftersale_text(None) == ""
+
+    imgs = filter_aftersale_images(
+        [
+            "https://t16img.yangkeduo.com/mms_static/5b7b192fb92926866c53d97ba8cce446.png",
+            "https://funimg.pddpic.com/chat_msg/4d0d6bba-7fae-4f58-a8b2-e868e9b298ae.png.slim.png",
+            "https://img.pddpic.com/aftersale/proof1.jpg",
+            "https://img.pddpic.com/aftersale/proof1.jpg",
+            "https://img.pddpic.com/aftersale/chat2.png",
+            "https://img.pddpic.com/mms-goods-image/2026-01-06/goods.jpeg",
+        ]
+    )
+    assert imgs == [
+        "https://img.pddpic.com/aftersale/proof1.jpg",
+        "https://img.pddpic.com/aftersale/chat2.png",
+    ]
+
+    data = ScrapedAftersaleData(
+        aftersale_information="质量不好",
+        aftersale_images=imgs,
+        product_name="测试商品",
+        product_id=sku,
+        item_id=item,
+    )
+    assert data.aftersale_image_json == '["https://img.pddpic.com/aftersale/proof1.jpg", "https://img.pddpic.com/aftersale/chat2.png"]'
+
+
+def test_parse_aftersale_ssr_html() -> None:
+    import json
+
+    sample_next_data = {
+        "props": {
+            "pageProps": {
+                "mmsNodeData": {
+                    "aftersaleDetail": {
+                        "id": 24530674908242,
+                        "orderSn": "261128-120858908172370",
+                        "goodsName": "KK树青少年软壳裤",
+                        "questionRemarks": "今天第一次穿 起球太严重了",
+                        "images": ["https://pfs.pinduoduo.com/aftersales-media-private/a.jpeg"],
+                        "afterSalesFlows": [
+                            {
+                                "operateType": 0,
+                                "operatorRole": 1,
+                                "images": ["https://pfs.pinduoduo.com/aftersales-media-private/a.jpeg"],
+                                "info": {"问题描述为": "今天第一次穿 起球太严重了"},
+                            }
+                        ],
+                    },
+                    "aftersaleImages": {
+                        "chatImages": ["https://chat-img.pddugc.com/chat-pic-mall-user-v1/b.jpeg"],
+                        "afsApplyImages": None,
+                        "flowImages": None,
+                    },
+                }
+            }
+        }
+    }
+    html = f'<html><script id="__NEXT_DATA__" type="application/json">{json.dumps(sample_next_data, ensure_ascii=False)}</script></html>'
+    res = parse_aftersale_ssr_html(
+        html,
+        expected_aftersale_id="24530674908242",
+        expected_order_id="261128-120858908172370",
+    )
+    assert res.found is True
+    assert res.aftersale_information == "今天第一次穿 起球太严重了"
+    assert res.goods_name == "KK树青少年软壳裤"
+    assert res.aftersale_images == [
+        "https://pfs.pinduoduo.com/aftersales-media-private/a.jpeg",
+        "https://chat-img.pddugc.com/chat-pic-mall-user-v1/b.jpeg",
+    ]
+
+    # 单号不匹配必须直接抛 PageElementCheckError（拒绝静默串单）
+    with pytest.raises(PageElementCheckError, match="单号校验不匹配"):
+        parse_aftersale_ssr_html(html, expected_aftersale_id="999999999")
+
+    # 缺失 __NEXT_DATA__ 必须直接抛异常
+    with pytest.raises(PageElementCheckError, match="__NEXT_DATA__"):
+        parse_aftersale_ssr_html("<html><body>captcha</body></html>")
+
+
+@pytest.mark.asyncio
+async def test_feishu_force_disable_for_debug_mode() -> None:
+    settings = Settings(
+        FEISHU_WEBHOOK_URL="https://open.feishu.cn/open-apis/bot/v2/hook/test",
+        FEISHU_WEBHOOK_SECRET="secret_key",
+        FEISHU_ALERT_ENABLED=True,
+    )
+    notifier = FeishuNotifier(settings, force_disable=True)
+    assert notifier.enabled is False
+    assert await notifier.send_alert("测试", "debug模式不应发送") is False
+    assert await notifier.send_daily_summary(["summary"]) is False
+
+
+@pytest.mark.asyncio
+async def test_sku_cache_hit_skips_order_page_query() -> None:
+    shop = ShopConfig(shop_id="663599807", shop_name="官方店", profile_id="Profile 2")
+    scraper = PddShopScraper(
+        client=None,  # type: ignore[arg-type]
+        shop=shop,
+        initial_sku_cache={
+            ("809282147664", "兔兔奶糖,M码"): ("KK树儿童帽子", "6941716598136", "KQ25115")
+        },
+    )
+    # 命中预加载 SKU 缓存时，完全不调用 client 浏览器订单查询
+    res = await scraper.fetch_order_product_info(
+        order_id="261216-000000000000001",
+        goods_id="809282147664",
+        sku_info="兔兔奶糖,M码",
+    )
+    assert res.product_name == "KK树儿童帽子"
+    assert res.product_id == "6941716598136"
+    assert res.item_id == "KQ25115"
+    assert scraper.sku_cache_hits == 1
+    assert scraper.order_page_queries == 0
+
+
+@pytest.mark.asyncio
+async def test_silent_rate_limit_backoff_and_resume(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from datetime import date
+
+    from pdd_aftersale.db.repository import AftersaleTaskRow
+    from pdd_aftersale.scraper import runner
+    from pdd_aftersale.scraper.pdd_pages import SilentRateLimitError
+
+    settings = Settings(
+        SCRAPE_DELAY_MIN=0.0,
+        SCRAPE_DELAY_MAX=0.0,
+        BATCH_COOLDOWN_EVERY=0,
+        RATE_LIMIT_BACKOFF_SCHEDULE="10,20",
+        FEISHU_ALERT_ENABLED=False,
+    )
+    assert settings.parse_rate_limit_backoff_schedule() == [10.0, 20.0]
+
+    slept: list[float] = []
+
+    async def fake_sleep(sec: float) -> None:
+        slept.append(sec)
+
+    monkeypatch.setattr(runner.asyncio, "sleep", fake_sleep)
+
+    class DummyBridge:
+        def __init__(self, *a, **kw) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a) -> None:
+            pass
+
+    attempts_by_row: dict[int, int] = {}
+
+    class DummyScraper:
+        def __init__(self, *a, **kw) -> None:
+            self.shop = kw["shop"]
+            self.sku_cache_hits = 0
+            self.order_page_queries = 0
+
+        async def open(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        async def scrape_row(self, row: AftersaleTaskRow) -> ScrapedAftersaleData:
+            cnt = attempts_by_row.get(row.row_id, 0) + 1
+            attempts_by_row[row.row_id] = cnt
+            # 第一条第 1 次触发静默频控，冷却后第 2 次恢复正常；第二条正常
+            if row.row_id == 1 and cnt == 1:
+                raise SilentRateLimitError("rate limited")
+            return ScrapedAftersaleData(
+                aftersale_information="ok",
+                aftersale_images=[],
+                product_name="商品",
+                product_id="SKU1",
+                item_id="KQ1",
+            )
+
+    updated_rows: list[int] = []
+
+    class DummyRepo:
+        async def load_sku_cache_for_shop(self, shop_id: str) -> dict:
+            return {}
+
+        async def update_scraped_result(self, row_id: int, data: ScrapedAftersaleData) -> int:
+            updated_rows.append(row_id)
+            return 1
+
+    monkeypatch.setattr(runner, "EgoBridgeClient", DummyBridge)
+    monkeypatch.setattr(runner, "PddShopScraper", DummyScraper)
+
+    shop = ShopConfig(shop_id="663599807", shop_name="官方店", profile_id="Profile 2")
+    rows = [
+        AftersaleTaskRow(1, date(2026, 12, 16), "663599807", "官方店", "as1", "ord1"),
+        AftersaleTaskRow(2, date(2026, 12, 16), "663599807", "官方店", "as2", "ord2"),
+    ]
+    stats = await runner._run_single_shop(
+        shop=shop,
+        rows=rows,
+        repo=DummyRepo(),  # type: ignore[arg-type]
+        notifier=FeishuNotifier(settings, force_disable=True),
+        captcha_handler=None,  # type: ignore[arg-type]
+        settings=settings,
+        dry_run=False,
+        debug=True,
+        sem=asyncio.Semaphore(1),
+        init_lock=asyncio.Lock(),
+    )
+    assert stats.succeeded == 2
+    assert stats.failed == 0
+    assert stats.rate_limit_waits == 1
+    assert stats.aborted_reason is None
+    assert updated_rows == [1, 2]
+    assert any(10.0 <= s <= 11.1 for s in slept)
+

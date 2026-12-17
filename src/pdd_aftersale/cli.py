@@ -1,0 +1,351 @@
+"""命令行入口：提供环境自检、SSH+PG 只读自检、ego-browser Bridge 自检及批处理调度。"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import ctypes
+import json
+import sys
+import time
+from datetime import date
+from pathlib import Path
+from typing import Any, Sequence
+
+from filelock import FileLock, Timeout
+from loguru import logger
+
+from pdd_aftersale.browser import EgoBridgeClient, SliderSolver
+from pdd_aftersale.config import Settings, ShopConfig, load_shops_config
+from pdd_aftersale.db import run_db_self_check
+from pdd_aftersale.notify import FeishuNotifier
+from pdd_aftersale.scraper import run_daily_batch
+
+
+def _setup_logging(settings: Settings, debug: bool = False) -> None:
+    settings.log_dir.mkdir(parents=True, exist_ok=True)
+    logger.remove()
+    logger.add(
+        sys.stderr,
+        level="DEBUG" if debug else "INFO",
+        format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level:<7}</level> | {message}",
+    )
+    logger.add(
+        settings.log_dir / "app_{time:YYYY-MM-DD}.log",
+        level="DEBUG",
+        rotation="00:00",
+        retention="14 days",
+        encoding="utf-8",
+    )
+
+
+async def _cmd_db_check(settings: Settings) -> int:
+    result = await run_db_self_check(settings)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+async def _cmd_feishu_check(settings: Settings) -> int:
+    notifier = FeishuNotifier(settings)
+    if not notifier.enabled:
+        raise RuntimeError("飞书告警未启用，请检查 .env 中的 FEISHU_ALERT_ENABLED 与 FEISHU_WEBHOOK_URL")
+    ok = await notifier.send_card(
+        title="拼多多售后信息抓取 - 连通性自检",
+        markdown_lines=[
+            "- 状态：**飞书 Webhook + 加签校验连通正常**",
+            f"- 当前目标表：`{settings.rpa_db_schema}.{settings.rpa_db_table}`",
+            f"- 最大并行数：`{settings.max_concurrency}`",
+        ],
+        template="green",
+    )
+    print(json.dumps({"ok": ok}, ensure_ascii=False, indent=2))
+    return 0 if ok else 1
+
+
+async def _cmd_ego_check(settings: Settings, test_space: bool) -> int:
+    async with EgoBridgeClient(settings) as client:
+        health = await client.health()
+        profile_list = await client.profiles()
+        existing_spaces = await client.list_task_spaces()
+
+        report: dict[str, object] = {
+            "health": health,
+            "profiles": profile_list,
+            "existing_spaces_count": len(existing_spaces),
+        }
+
+        if test_space:
+            space_name = "pdd-aftersale-poc-check"
+            space_info = await client.ensure_space(space_name)
+            await client.goto(space_name, "about:blank")
+            page_url = await client.url(space_name)
+            finish_info = await client.finish_space(space_name, keep=[])
+            report["space_smoke"] = {
+                "created": space_info,
+                "url": page_url,
+                "finished": finish_info,
+            }
+
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _get_foreground_window_info() -> dict[str, Any]:
+    """读取当前 Windows 前台窗口句柄与标题，用于检测后台操作是否抢焦点。"""
+    if sys.platform != "win32":
+        return {"hwnd": 0, "title": ""}
+    user32 = ctypes.windll.user32
+    hwnd = int(user32.GetForegroundWindow())
+    length = int(user32.GetWindowTextLengthW(hwnd))
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return {"hwnd": hwnd, "title": buf.value}
+
+
+async def _cmd_ego_parallel_check(settings: Settings, target_url: str) -> int:
+    shops = load_shops_config(settings.shops_config_path)
+    if not shops:
+        raise RuntimeError(f"在 {settings.shops_config_path} 中未找到已启用的店铺配置")
+
+    fg_before_init = _get_foreground_window_info()
+    started_at = time.perf_counter()
+
+    async with EgoBridgeClient(settings) as client:
+        # 阶段 1：串行错峰创建 6 个店铺 Space，并立即通过 CDP 最小化窗口
+        init_infos: dict[str, dict[str, Any]] = {}
+        try:
+            for shop in shops:
+                space_name = f"{shop.space_name}-check"
+                init_infos[shop.shop_id] = await client.ensure_space(
+                    space_name, profile_id=shop.profile_id, minimize=True
+                )
+
+            fg_after_init = _get_foreground_window_info()
+            fg_scrape_samples: list[dict[str, Any]] = []
+
+            # 阶段 2：在全部最小化状态下，6 路真正并行访问页面并验证登录态与焦点零变化
+            async def _scrape_one(shop: ShopConfig) -> dict[str, Any]:
+                t0 = time.perf_counter()
+                space_name = f"{shop.space_name}-check"
+                info = init_infos[shop.shop_id]
+                try:
+                    await client.goto(space_name, target_url)
+                    fg_scrape_samples.append(_get_foreground_window_info())
+                    final_url = await client.url(space_name)
+                    page_title = await client.title(space_name)
+                    fg_scrape_samples.append(_get_foreground_window_info())
+                    is_login_page = any(
+                        kw in final_url.lower() for kw in ("login", "passport", "signin")
+                    )
+                    return {
+                        "shop_id": shop.shop_id,
+                        "shop_name": shop.shop_name,
+                        "profile_id": shop.profile_id,
+                        "space_id": info.get("spaceId"),
+                        "minimized": info.get("minimized"),
+                        "ok": True,
+                        "final_url": final_url,
+                        "title": page_title,
+                        "login_ok": not is_login_page,
+                        "elapsed_sec": round(time.perf_counter() - t0, 2),
+                    }
+                except Exception as exc:
+                    return {
+                        "shop_id": shop.shop_id,
+                        "shop_name": shop.shop_name,
+                        "profile_id": shop.profile_id,
+                        "space_id": info.get("spaceId"),
+                        "minimized": info.get("minimized"),
+                        "ok": False,
+                        "error": str(exc),
+                        "elapsed_sec": round(time.perf_counter() - t0, 2),
+                    }
+
+            results = await asyncio.gather(*(_scrape_one(shop) for shop in shops))
+            fg_after_scrape = _get_foreground_window_info()
+        finally:
+            for shop in shops:
+                if shop.shop_id in init_infos:
+                    try:
+                        await client.finish_space(f"{shop.space_name}-check", keep=[])
+                    except Exception as exc:
+                        logger.warning("清理 Space 失败: {}", exc)
+
+    scrape_focus_changed = any(
+        sample["hwnd"] != fg_after_init["hwnd"] for sample in [*fg_scrape_samples, fg_after_scrape]
+    )
+
+    report = {
+        "total_shops": len(shops),
+        "success_count": sum(1 for r in results if r.get("ok")),
+        "login_ok_count": sum(1 for r in results if r.get("login_ok")),
+        "total_elapsed_sec": round(time.perf_counter() - started_at, 2),
+        "foreground_focus": {
+            "before_init": fg_before_init,
+            "after_init_and_minimize": fg_after_init,
+            "after_parallel_scrape": fg_after_scrape,
+            "changed_during_init": fg_after_init["hwnd"] != fg_before_init["hwnd"],
+            "changed_during_parallel_scrape": scrape_focus_changed,
+        },
+        "results": results,
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report["success_count"] == len(shops) else 1
+
+
+def _cmd_env_check() -> int:
+    solver = SliderSolver()
+    track = solver.build_human_track(start_x=10.0, start_y=20.0, distance_x=120.0)
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "python": sys.version,
+                "slider_solver_ready": True,
+                "sample_track_points": len(track),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+async def _cmd_run(
+    settings: Settings,
+    dt_str: str | None = None,
+    all_dates: bool = False,
+    shop_ids: list[str] | None = None,
+    limit: int | None = None,
+    include_filled: bool = False,
+    dry_run: bool = False,
+    debug: bool = False,
+) -> int:
+    target_date = date.fromisoformat(dt_str) if dt_str else None
+    settings.runtime_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = settings.runtime_dir / "daily_job.run.lock"
+    lock = FileLock(str(lock_path), timeout=0)
+    try:
+        with lock:
+            logger.info("已获取任务防重入锁: {}", lock_path)
+            report = await run_daily_batch(
+                settings=settings,
+                target_date=target_date,
+                all_dates=all_dates,
+                shop_ids=shop_ids,
+                limit_per_shop=limit,
+                include_filled=include_filled,
+                dry_run=dry_run,
+                debug=debug,
+            )
+            print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+            return 0 if report.total_failed == 0 else 1
+    except Timeout:
+        logger.warning("检测到已有任务实例正在运行 ({})，本次定时触发自动跳过", lock_path)
+        return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pdd-aftersale",
+        description="拼多多售后与订单商品信息后台 6 并行抓取工具",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("env-check", help="验证 Python 3.11、ddddocr 及核心依赖初始化")
+    sub.add_parser("db-check", help="执行 SSH 隧道与 PostgreSQL 只读身份自检")
+    sub.add_parser("feishu-check", help="发送一条飞书测试卡片验证 Webhook 与加签配置")
+
+    ego_parser = sub.add_parser("ego-check", help="验证 ego-browser 常驻 Bridge 与本机 Profiles")
+    ego_parser.add_argument(
+        "--test-space",
+        action="store_true",
+        help="额外创建并销毁一个临时 TaskSpace 以验证端到端控制闭环",
+    )
+
+    parallel_parser = sub.add_parser(
+        "ego-parallel-check",
+        help="并发验证 config/shops.yaml 中全部店铺的独立 Profile Space、登录态与后台不抢焦点",
+    )
+    parallel_parser.add_argument(
+        "--url",
+        default="https://mms.pinduoduo.com/home",
+        help="只读探测目标地址（默认拼多多商家后台首页）",
+    )
+
+    run_parser = sub.add_parser("run", help="执行每日定时抓取主流程（默认抓昨天，支持指定日期）")
+    run_parser.add_argument(
+        "--dt",
+        default=None,
+        help="指定业务日期 (YYYY-MM-DD)，留空默认昨天",
+    )
+    run_parser.add_argument(
+        "--all-dates",
+        action="store_true",
+        help="不限业务日期，按最新日期倒序拉取未抓取记录（配合 --limit 可用于跨天补数/压测）",
+    )
+    run_parser.add_argument(
+        "--shop-id",
+        action="append",
+        dest="shop_ids",
+        help="仅运行指定 shop_id（可重复传入多个），留空运行全部启用店铺",
+    )
+    run_parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="限制每个店铺最多处理的条数（调试/小批量验证用）",
+    )
+    run_parser.add_argument(
+        "--include-filled",
+        action="store_true",
+        help="包含已回填过的记录（强制重抓）",
+    )
+    run_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅抓取并输出结果，不写回数据库",
+    )
+    run_parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="调试模式：不最小化浏览器窗口并输出 DEBUG 级日志，便于实时观察运行状态",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    settings = Settings()
+    debug_flag = bool(getattr(args, "debug", False))
+    _setup_logging(settings, debug=debug_flag)
+
+    if args.command == "env-check":
+        return _cmd_env_check()
+    if args.command == "db-check":
+        return asyncio.run(_cmd_db_check(settings))
+    if args.command == "feishu-check":
+        return asyncio.run(_cmd_feishu_check(settings))
+    if args.command == "ego-check":
+        return asyncio.run(_cmd_ego_check(settings, test_space=args.test_space))
+    if args.command == "ego-parallel-check":
+        return asyncio.run(_cmd_ego_parallel_check(settings, target_url=args.url))
+    if args.command == "run":
+        return asyncio.run(
+            _cmd_run(
+                settings,
+                dt_str=args.dt,
+                all_dates=args.all_dates,
+                shop_ids=args.shop_ids,
+                limit=args.limit,
+                include_filled=args.include_filled,
+                dry_run=args.dry_run,
+                debug=debug_flag,
+            )
+        )
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

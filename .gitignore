@@ -1,0 +1,23 @@
+# Local tooling & virtual environment
+.tools/
+.venv/
+database.md
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets & local configs
+.env
+.env.*
+!.env.example
+config/shops.yaml
+
+# Runtime outputs & artifacts
+logs/
+runtime/
+screenshots/
+*.run.lock
+*.pid

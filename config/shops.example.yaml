@@ -1,0 +1,27 @@
+# 6 个店铺账号与 ego-lite 浏览器 Profile 映射配置
+# 复制本文件为 config/shops.yaml 后，运行 `uv run pdd-aftersale ego-check` 查看本机可用的 profileId。
+shops:
+  - shop_id: "shop_01"
+    shop_name: "店铺1"
+    profile_id: "REPLACE_WITH_PROFILE_ID_1"
+    enabled: true
+  - shop_id: "shop_02"
+    shop_name: "店铺2"
+    profile_id: "REPLACE_WITH_PROFILE_ID_2"
+    enabled: true
+  - shop_id: "shop_03"
+    shop_name: "店铺3"
+    profile_id: "REPLACE_WITH_PROFILE_ID_3"
+    enabled: true
+  - shop_id: "shop_04"
+    shop_name: "店铺4"
+    profile_id: "REPLACE_WITH_PROFILE_ID_4"
+    enabled: true
+  - shop_id: "shop_05"
+    shop_name: "店铺5"
+    profile_id: "REPLACE_WITH_PROFILE_ID_5"
+    enabled: true
+  - shop_id: "shop_06"
+    shop_name: "店铺6"
+    profile_id: "REPLACE_WITH_PROFILE_ID_6"
+    enabled: true
