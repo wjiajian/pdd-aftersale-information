@@ -15,7 +15,7 @@ from typing import Any, Sequence
 from filelock import FileLock, Timeout
 from loguru import logger
 
-from pdd_aftersale.browser import EgoBridgeClient, SliderSolver, VisionClickSolver
+from pdd_aftersale.browser import EgoBridgeClient, SliderSolver, VisionClickSolver, detect_image_mime
 from pdd_aftersale.config import Settings, ShopConfig, load_shops_config
 from pdd_aftersale.db import run_db_self_check
 from pdd_aftersale.notify import FeishuNotifier
@@ -214,6 +214,10 @@ def _cmd_env_check() -> int:
 async def _cmd_vision_check(
     settings: Settings, image_path: str, instruction: str, crop: str | None = None
 ) -> int:
+    import io
+
+    from PIL import Image
+
     solver = VisionClickSolver(settings)
     path = Path(image_path)
     if not path.is_file():
@@ -222,36 +226,58 @@ async def _cmd_vision_check(
         raise RuntimeError(
             "多模态大模型未配置，请检查 .env 中的 VLM_API_KEY / VLM_BASE_URL / VLM_MODEL"
         )
-    mime = "image/jpeg" if path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
     image_bytes = path.read_bytes()
-    if crop:
-        # 支持 --crop x,y,w,h 裁切出验证码题面区域，避免整页截图拉低定位精度
-        import io
-
-        from PIL import Image
-
-        x, y, w, h = (int(float(v)) for v in crop.split(","))
-        with Image.open(io.BytesIO(image_bytes)) as img:
+    mime = detect_image_mime(
+        image_bytes,
+        fallback="image/jpeg" if path.suffix.lower() in (".jpg", ".jpeg") else "image/png",
+    )
+    crop_offset = (0, 0)
+    with Image.open(io.BytesIO(image_bytes)) as img:
+        img_w, img_h = img.size
+        target_w, target_h = img_w, img_h
+        if crop:
+            # 支持 --crop x,y,w,h 裁切出验证码题面区域，并严格校验范围防止黑边补齐偏移坐标
+            parts = [p.strip() for p in crop.split(",")]
+            if len(parts) != 4:
+                raise ValueError(f"--crop 格式应为 x,y,w,h，当前为: {crop!r}")
+            try:
+                x, y, w, h = (int(float(v)) for v in parts)
+            except ValueError as exc:
+                raise ValueError(f"--crop 参数必须为数字: {crop!r}") from exc
+            if w <= 0 or h <= 0:
+                raise ValueError(f"--crop 宽高必须大于 0: w={w}, h={h}")
+            if x < 0 or y < 0 or x + w > img_w or y + h > img_h:
+                raise ValueError(
+                    f"--crop 区域 ({x}, {y}, {w}, {h}) 超出图片尺寸 ({img_w}x{img_h})"
+                )
             buf = io.BytesIO()
             img.crop((x, y, x + w, y + h)).save(buf, format="PNG")
             image_bytes = buf.getvalue()
-        mime = "image/png"
+            mime = "image/png"
+            crop_offset = (x, y)
+            target_w, target_h = w, h
+
     started = time.perf_counter()
     point = await solver.solve(image_bytes, instruction, mime=mime)
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "image": str(path),
-                "instruction": instruction,
-                "model": solver.model,
-                "point_ratio": point.to_dict(),
-                "elapsed_sec": round(time.perf_counter() - started, 2),
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    point_px = {
+        "x": round(point.x_ratio * target_w, 1),
+        "y": round(point.y_ratio * target_h, 1),
+    }
+    output: dict[str, Any] = {
+        "ok": True,
+        "image": str(path),
+        "instruction": instruction,
+        "model": solver.model,
+        "point_ratio": point.to_dict(),
+        "point_px": point_px,
+        "elapsed_sec": round(time.perf_counter() - started, 2),
+    }
+    if crop:
+        output["page_point_px"] = {
+            "x": round(crop_offset[0] + point_px["x"], 1),
+            "y": round(crop_offset[1] + point_px["y"], 1),
+        }
+    print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -369,7 +395,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--debug",
         action="store_true",
-        help="调试模式：不最小化浏览器窗口并输出 DEBUG 级日志，便于实时观察运行状态",
+        help="调试模式：不最小化浏览器窗口、输出 DEBUG 级日志并屏蔽飞书推送（也可在 .env 设置 DEBUG=true）",
     )
     return parser
 
@@ -378,7 +404,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     settings = Settings()
-    debug_flag = bool(getattr(args, "debug", False))
+    debug_flag = bool(getattr(args, "debug", False)) or settings.debug
     _setup_logging(settings, debug=debug_flag)
 
     if args.command == "env-check":

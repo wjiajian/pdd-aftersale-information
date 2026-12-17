@@ -43,6 +43,9 @@ class Settings(BaseSettings):
         case_sensitive=False,
     )
 
+    # 调试与运行开关（设为 true 等效于 CLI --debug：输出 DEBUG 日志、不最小化窗口、屏蔽飞书告警）
+    debug: bool = Field(default=False, alias="DEBUG")
+
     # SSH 隧道配置（与历史影刀脚本环境变量保持兼容）
     rpa_ssh_host: str = Field(default="14.103.52.197", alias="RPA_SSH_HOST")
     rpa_ssh_port: int = Field(default=22, alias="RPA_SSH_PORT")

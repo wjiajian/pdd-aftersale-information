@@ -7,13 +7,18 @@ from typing import Any
 
 import pytest
 
-from pdd_aftersale.browser.vision import ClickPoint, VisionClickError, VisionClickSolver
+from pdd_aftersale.browser.vision import (
+    ClickPoint,
+    VisionClickError,
+    VisionClickSolver,
+    detect_image_mime,
+)
 from pdd_aftersale.config import Settings
 from pdd_aftersale.scraper.captcha import CaptchaFailedError, CaptchaHandler
 
 
 def test_parse_point_variants() -> None:
-    from pdd_aftersale.browser.vision import _parse_point_payload
+    from pdd_aftersale.browser.vision import _extract_message_text, _parse_point_payload
 
     pair, reason = _parse_point_payload('{"point": [372, 830], "reason": "最小的绿色球体"}')
     assert pair == [372.0, 830.0]
@@ -23,16 +28,40 @@ def test_parse_point_variants() -> None:
     pair, _ = _parse_point_payload('```json\n{"point": [370, 835]}\n```')
     assert pair == [370.0, 835.0]
 
-    # 纯数组 / x-y 字段 / bbox 中心 / 夹带自然语言
+    # 纯数组 / x-y 字段 / bbox 中心 / 夹带自然语言 / 多 JSON 片段 / 字符串内含花括号
     assert _parse_point_payload("[370, 830]")[0] == [370.0, 830.0]
     assert _parse_point_payload('{"x": 0.37, "y": 0.83}')[0] == [0.37, 0.83]
     assert _parse_point_payload('{"bbox_2d": [300, 700, 400, 900]}')[0] == [350.0, 800.0]
     assert _parse_point_payload('结果如下 {"point": [12, 34]} 完毕')[0] == [12.0, 34.0]
+    assert _parse_point_payload('说明 {"note": "先定位"} 结论 {"point": [210, 420]}')[0] == [210.0, 420.0]
+    assert _parse_point_payload('结果：{"point": [150, 250], "reason": "带 { } 符号"} 完毕')[0] == [150.0, 250.0]
 
-    with pytest.raises(VisionClickError):
-        _parse_point_payload("我找不到目标")
-    with pytest.raises(VisionClickError):
-        _parse_point_payload("")
+    # 畸形结构应统一抛出 VisionClickError（不能透出 IndexError / TypeError）
+    for bad in ("我找不到目标", "", "   ", "[]", "[372]", '{"point": [null, 500]}', "[{}]", '{"point": [true, 1]}'):
+        with pytest.raises(VisionClickError):
+            _parse_point_payload(bad)
+
+    # content 为空串或 None 时可回退到 reasoning_content
+    assert (
+        _extract_message_text(
+            {"choices": [{"message": {"content": "", "reasoning_content": '{"point": [100, 200]}'}}]}
+        )
+        == '{"point": [100, 200]}'
+    )
+    assert (
+        _extract_message_text(
+            {"choices": [{"message": {"content": None, "reasoning_content": '{"point": [100, 200]}'}}]}
+        )
+        == '{"point": [100, 200]}'
+    )
+
+
+def test_detect_image_mime() -> None:
+    assert detect_image_mime(b"\x89PNG\r\n\x1a\nxxxx") == "image/png"
+    assert detect_image_mime(b"\xff\xd8\xff\xe0xxxx") == "image/jpeg"
+    assert detect_image_mime(b"RIFF\x00\x00\x00\x00WEBP") == "image/webp"
+    assert detect_image_mime(b"GIF89axxxx") == "image/gif"
+    assert detect_image_mime(b"unknown", fallback="image/jpeg") == "image/jpeg"
 
 
 def test_normalize_scales_and_bounds() -> None:
@@ -61,22 +90,43 @@ def test_settings_vlm_fields(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VLM_API_KEY", "")
     assert Settings().vlm_enabled is False
 
+    # 显式传入空字符串应生效，且 base_url 尾部的 /chat/completions 会自动去重
+    solver_empty = VisionClickSolver(settings, base_url="", model="")
+    assert solver_empty.is_configured is False
+    solver_dup = VisionClickSolver(
+        base_url="https://example.com/v1/chat/completions/",
+        api_key="sk-1",
+        model="m1",
+        max_retries=0,
+    )
+    assert solver_dup._base_url == "https://example.com/v1"
+    assert solver_dup._max_retries == 1
+
 
 class _FakeClient:
-    """最小化的 EgoBridgeClient 替身：按脚本顺序返回检测结果并记录点击事件。"""
+    """最小化的 EgoBridgeClient 替身：按脚本顺序返回点选/滑块检测结果并记录点击事件。"""
 
-    def __init__(self, click_detections: list[dict[str, Any]]) -> None:
+    def __init__(
+        self,
+        click_detections: list[dict[str, Any]],
+        slider_detections: list[dict[str, Any]] | None = None,
+    ) -> None:
         self._click_detections = list(click_detections)
+        self._slider_detections = list(slider_detections or [])
+        self.eval_order: list[str] = []
         self.cdp_events: list[dict[str, Any]] = []
         self.screenshots: list[Any] = []
 
     async def evaluate(self, space: str, expression: str, arg: Any = None, page: str = "p1") -> Any:
-        # 滑块检测始终返回未命中（present=False），点选检测返回脚本化结果
-        if "节点" in expression or "请(?:依次|按顺序)?点击" in expression:
+        if "fullInstructionRe" in expression or "请(?:依次|按顺序)?点击[^" in expression:
+            self.eval_order.append("click")
             if not self._click_detections:
                 return {"present": False}
             return self._click_detections.pop(0)
-        return {"present": False}
+        self.eval_order.append("slider")
+        if not self._slider_detections:
+            return {"present": False}
+        return self._slider_detections.pop(0)
 
     async def call(self, method: str, params: dict[str, Any] | None = None) -> Any:
         if method == "cdp":
@@ -178,7 +228,16 @@ async def test_click_flow_retries_with_refresh(monkeypatch: pytest.MonkeyPatch, 
     assert len(client.cdp_events) == 9
 
 
-async def test_click_flow_fails_after_max_attempts(tmp_path: Path) -> None:
+async def test_click_flow_fails_after_max_attempts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import pdd_aftersale.scraper.captcha as captcha_mod
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(captcha_mod.asyncio, "sleep", fake_sleep)
+
     client = _FakeClient([_click_info() for _ in range(10)])
     solver = _StubClickSolver(VisionClickError("VLM 不可用"))
     handler = CaptchaHandler(
@@ -191,6 +250,122 @@ async def test_click_flow_fails_after_max_attempts(tmp_path: Path) -> None:
     with pytest.raises(CaptchaFailedError):
         await handler.handle_if_present(client, "space", "p1", "test")  # type: ignore[arg-type]
     assert len(solver.calls) == 2
+    assert len(client.screenshots) == 1
+
+
+async def test_click_not_hijacked_when_slider_box_matches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """即使滑块选择器误命中 .captcha-wrapper，也应优先进入点选求解而非报 unrecognized。"""
+    import pdd_aftersale.scraper.captcha as captcha_mod
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(captcha_mod.asyncio, "sleep", fake_sleep)
+
+    client = _FakeClient(
+        click_detections=[_click_info(), {"present": False}],
+        slider_detections=[{"present": False}],
+    )
+    solver = _StubClickSolver(ClickPoint(x_ratio=0.4, y_ratio=0.6, reason="ok"))
+    handler = CaptchaHandler(
+        solver=object(),  # type: ignore[arg-type]
+        click_solver=solver,  # type: ignore[arg-type]
+        max_attempts=2,
+        screenshot_dir=tmp_path,
+    )
+
+    ok = await handler.handle_if_present(client, "space", "p1", "test")  # type: ignore[arg-type]
+    assert ok is True
+    assert client.eval_order == ["click", "click", "slider"]
+    assert solver.calls == ["请点击最小绿色球体"]
+
+    # 若首次点选未出现、滑块返回残缺元素（bg=None）但随后页面渲染出点选，应转交点选而非报 unrecognized
+    client_handoff = _FakeClient(
+        click_detections=[{"present": False}, _click_info(), {"present": False}],
+        slider_detections=[
+            {"present": True, "kind": "pdd_slider", "bg": None, "sliderImg": None, "handleRect": None},
+            {"present": False},
+        ],
+    )
+    solver2 = _StubClickSolver(ClickPoint(x_ratio=0.4, y_ratio=0.6, reason="ok"))
+    handler2 = CaptchaHandler(
+        solver=object(),  # type: ignore[arg-type]
+        click_solver=solver2,  # type: ignore[arg-type]
+        max_attempts=2,
+        screenshot_dir=tmp_path,
+    )
+    ok2 = await handler2.handle_if_present(client_handoff, "space", "p1", "test")  # type: ignore[arg-type]
+    assert ok2 is True
+    assert solver2.calls == ["请点击最小绿色球体"]
+
+
+async def test_click_refresh_slow_reload_does_not_false_pass(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """点刷新后若新题面短暂未加载出来（首次复检 present=False），轮询等待后应继续求解而非误判通过。"""
+    import pdd_aftersale.scraper.captcha as captcha_mod
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(captcha_mod.asyncio, "sleep", fake_sleep)
+
+    # 第 1 次进入点选 -> 点完仍存在 -> 点刷新后第 1 次轮询未加载完(False) -> 第 2 次轮询出现新题 -> 第 2 轮点完通过
+    client = _FakeClient(
+        [
+            _click_info("请点击最小绿色球体"),
+            _click_info("请点击最小绿色球体"),
+            {"present": False},
+            _click_info("请点击最大红色球体"),
+            {"present": False},
+        ]
+    )
+    solver = _StubClickSolver(ClickPoint(x_ratio=0.5, y_ratio=0.5, reason="ok"))
+    handler = CaptchaHandler(
+        solver=object(),  # type: ignore[arg-type]
+        click_solver=solver,  # type: ignore[arg-type]
+        max_attempts=3,
+        screenshot_dir=tmp_path,
+    )
+
+    ok = await handler.handle_if_present(client, "space", "p1", "test")  # type: ignore[arg-type]
+    assert ok is True
+    assert solver.calls == ["请点击最小绿色球体", "请点击最大红色球体"]
+
+
+async def test_click_multiclick_fails_fast_without_calling_vlm(tmp_path: Path) -> None:
+    info = _click_info("请依次点击：春 夏 秋")
+    info["multiClick"] = True
+    client = _FakeClient([info])
+    solver = _StubClickSolver(ClickPoint(x_ratio=0.5, y_ratio=0.5, reason="ok"))
+    handler = CaptchaHandler(
+        solver=object(),  # type: ignore[arg-type]
+        click_solver=solver,  # type: ignore[arg-type]
+        max_attempts=3,
+        screenshot_dir=tmp_path,
+    )
+
+    with pytest.raises(CaptchaFailedError, match="多目标依次点选"):
+        await handler.handle_if_present(client, "space", "p1", "test")  # type: ignore[arg-type]
+    assert solver.calls == []
+    assert len(client.screenshots) == 1
+
+
+async def test_click_non_retryable_vlm_error_fails_fast(tmp_path: Path) -> None:
+    client = _FakeClient([_click_info()])
+    solver = _StubClickSolver(VisionClickError("VLM HTTP 401: invalid key", retryable=False))
+    handler = CaptchaHandler(
+        solver=object(),  # type: ignore[arg-type]
+        click_solver=solver,  # type: ignore[arg-type]
+        max_attempts=5,
+        screenshot_dir=tmp_path,
+    )
+
+    with pytest.raises(CaptchaFailedError, match="不可重试"):
+        await handler.handle_if_present(client, "space", "p1", "test")  # type: ignore[arg-type]
+    assert len(solver.calls) == 1
     assert len(client.screenshots) == 1
 
 
@@ -266,3 +441,78 @@ async def test_vision_solver_http_roundtrip(monkeypatch: pytest.MonkeyPatch) -> 
     assert user_content[0]["type"] == "image_url"
     assert user_content[0]["image_url"]["url"].startswith("data:image/png;base64,")
     assert "请点击最小绿色球体" in user_content[1]["text"]
+
+
+async def test_vision_solver_http_401_no_retry_and_500_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    import pdd_aftersale.browser.vision as vision_mod
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(vision_mod.asyncio, "sleep", fake_sleep)
+
+    calls: list[int] = []
+    status_seq: list[int] = [401]
+
+    class _Resp:
+        def __init__(self, code: int) -> None:
+            self.status_code = code
+            self.text = f"err-{code}"
+
+        def json(self) -> dict[str, Any]:
+            return {"choices": [{"message": {"content": '{"point": [500, 500]}'}}]}
+
+    class _Client:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "_Client":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> _Resp:
+            code = status_seq.pop(0)
+            calls.append(code)
+            return _Resp(code)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+
+    solver = VisionClickSolver(
+        base_url="https://example.com/v1",
+        api_key="sk-bad",
+        model="qwen-vl-max",
+        max_retries=3,
+    )
+    with pytest.raises(VisionClickError) as exc_info:
+        await solver.solve(b"\xff\xd8\xff fake jpeg", "请点击目标")
+    assert exc_info.value.retryable is False
+    assert calls == [401]
+
+    # 500 应重试并最终成功
+    calls.clear()
+    status_seq[:] = [500, 200]
+    pt = await solver.solve(b"\xff\xd8\xff fake jpeg", "请点击目标")
+    assert (pt.x_ratio, pt.y_ratio) == pytest.approx((0.5, 0.5))
+    assert calls == [500, 200]
+
+
+async def test_cli_vision_check_crop_validation(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from pdd_aftersale.cli import _cmd_vision_check
+
+    img_path = tmp_path / "sample.png"
+    Image.new("RGB", (200, 100), color="white").save(img_path, format="PNG")
+    settings = Settings(VLM_API_KEY="sk-test", VLM_BASE_URL="https://example.com/v1", VLM_MODEL="m")
+
+    with pytest.raises(ValueError, match="格式应为"):
+        await _cmd_vision_check(settings, str(img_path), "请点击", crop="10,20,30")
+    with pytest.raises(ValueError, match="必须大于 0"):
+        await _cmd_vision_check(settings, str(img_path), "请点击", crop="10,20,0,50")
+    with pytest.raises(ValueError, match="超出图片尺寸"):
+        await _cmd_vision_check(settings, str(img_path), "请点击", crop="150,10,100,50")

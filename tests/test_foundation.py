@@ -371,3 +371,27 @@ async def test_silent_rate_limit_backoff_and_resume(monkeypatch: pytest.MonkeyPa
     assert updated_rows == [1, 2]
     assert any(10.0 <= s <= 11.1 for s in slept)
 
+
+def test_settings_debug_switch_and_cli_merge(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pdd_aftersale.cli as cli_mod
+
+    monkeypatch.setenv("DEBUG", "true")
+    assert Settings().debug is True
+
+    monkeypatch.setenv("DEBUG", "false")
+    assert Settings().debug is False
+
+    # 验证未传 --debug 时，环境变量 DEBUG=true 同样能激活 CLI debug 模式
+    captured: dict[str, bool] = {}
+
+    async def fake_cmd_run(settings: Settings, **kwargs) -> int:
+        captured["debug"] = bool(kwargs.get("debug"))
+        return 0
+
+    monkeypatch.setenv("DEBUG", "true")
+    monkeypatch.setattr(cli_mod, "_setup_logging", lambda settings, debug=False: captured.setdefault("log_debug", debug))
+    monkeypatch.setattr(cli_mod, "_cmd_run", fake_cmd_run)
+    rc = cli_mod.main(["run", "--dry-run"])
+    assert rc == 0
+    assert captured == {"log_debug": True, "debug": True}
+

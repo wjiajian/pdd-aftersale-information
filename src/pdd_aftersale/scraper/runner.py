@@ -365,7 +365,7 @@ async def run_daily_batch(
     # debug 模式下彻底禁止发送任何飞书告警与日报通知
     notifier = FeishuNotifier(settings, force_disable=debug)
     if debug:
-        logger.info("当前为 --debug 模式，已自动屏蔽飞书通知推送")
+        logger.info("当前为 debug 模式，已自动屏蔽飞书通知推送")
     started_at = time.perf_counter()
 
     async with DatabaseManager(settings) as db:

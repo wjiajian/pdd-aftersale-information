@@ -21,6 +21,7 @@ class CaptchaFailedError(RuntimeError):
 
 _DETECT_SLIDER_JS = r"""(() => {
     const keywords = ['请向右滑块完成拼图', '向右滑动', '拖动滑块', '完成拼图', '安全验证', '人机验证'];
+    const clickInstructionRe = /请(?:依次|按顺序)?点击/;
     const isVisible = (el) => {
         if (!el) return false;
         const style = window.getComputedStyle(el);
@@ -55,6 +56,11 @@ _DETECT_SLIDER_JS = r"""(() => {
         const sliderImg = extractMedia(sliderEl);
         const handleRect = handleEl && isVisible(handleEl) ? handleEl.getBoundingClientRect().toJSON() : null;
         const refreshRect = refreshEl && isVisible(refreshEl) ? refreshEl.getBoundingClientRect().toJSON() : null;
+        const boxText = (pddBox.innerText || '').slice(0, 200);
+        // 若 .captcha-wrapper 内实为点选验证码且缺少滑块元素，不抢占点选分支
+        if (!(bg && sliderImg && handleRect) && clickInstructionRe.test(boxText)) {
+            return { present: false };
+        }
         return {
             present: true,
             kind: 'pdd_slider',
@@ -62,16 +68,17 @@ _DETECT_SLIDER_JS = r"""(() => {
             sliderImg,
             handleRect,
             refreshRect,
-            boxText: (pddBox.innerText || '').slice(0, 200)
+            boxText
         };
     }
 
-    // 2. 通用滑块验证码容器兜底
+    // 2. 通用滑块验证码容器兜底（排除含点选指令的弹窗）
     const containers = [...document.querySelectorAll(
         '[class*="captcha"], [class*="Captcha"], [class*="verify"], [class*="Verify"], [class*="slider"], [class*="Slider"], [role="dialog"]'
     )].filter(el => {
         if (!isVisible(el)) return false;
         const txt = (el.innerText || '').trim();
+        if (clickInstructionRe.test(txt)) return false;
         const imgs = el.querySelectorAll('img, canvas');
         return imgs.length >= 2 || keywords.some(k => txt.includes(k));
     });
@@ -152,64 +159,93 @@ _DETECT_CLICK_JS = r"""(() => {
         return { tag: el.tagName, src, ...rect, area: rect.width * rect.height };
     };
 
-    const instructionRe = /请(?:依次|按顺序)?点击[^\n]{0,40}/;
-    const instruction = (() => {
-        // 优先从可见文本中匹配题面指令，取最短的完整匹配
-        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-        let best = null;
-        let node;
-        while ((node = walker.nextNode())) {
-            const text = (node.nodeValue || '').trim();
-            const m = text.match(instructionRe);
-            if (!m) continue;
-            const parent = node.parentElement;
-            if (!parent || !isVisible(parent)) continue;
-            best = m[0].trim();
-            break;
-        }
-        return best;
-    })();
-    if (!instruction) return { present: false };
-
-    // 从指令文本节点向上爬到最近的「同时包含图片」的祖先，即为题面卡片
-    const findCard = () => {
-        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-        let node;
-        while ((node = walker.nextNode())) {
-            const m = (node.nodeValue || '').trim().match(instructionRe);
-            if (!m) continue;
-            let el = node.parentElement;
-            for (let i = 0; i < 8 && el && el !== document.body; i += 1) {
+    const prefixRe = /请(?:依次|按顺序)?点击/;
+    const fullInstructionRe = /请(?:依次|按顺序)?点击[^\n]{1,40}/;
+    const findAncestorCard = (anchorEl) => {
+        let el = anchorEl;
+        for (let i = 0; i < 8 && el && el !== document.body; i += 1) {
+            if (isVisible(el)) {
                 const media = [...el.querySelectorAll('img, canvas')]
                     .map(extractMedia)
                     .filter(x => x && x.width >= 80 && x.height >= 60);
-                if (media.length > 0) return el;
-                el = el.parentElement;
+                if (media.length > 0) return { card: el, mediaNodes: media };
             }
+            el = el.parentElement;
         }
         return null;
     };
-    const card = findCard();
-    if (!card || !isVisible(card)) return { present: false };
 
-    const mediaNodes = [...card.querySelectorAll('img, canvas')]
-        .map(extractMedia)
-        .filter(m => m && m.width >= 80 && m.height >= 60);
-    if (mediaNodes.length === 0) return { present: false };
+    // 单遍遍历可见文本节点：兼容题面跨子标签（如 <div>请点击<span>最小绿色球体</span></div>），
+    // 取最短的完整指令匹配并直接复用命中节点向上定位卡片
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let bestMatch = null;
+    let node;
+    while ((node = walker.nextNode())) {
+        const rawText = (node.nodeValue || '').trim();
+        if (!prefixRe.test(rawText)) continue;
+        const parent = node.parentElement;
+        if (!parent || !isVisible(parent)) continue;
+
+        const stripTail = (s) => s.replace(/[\s：:]+$/g, '');
+        const textCandidates = parent.children.length > 0
+            ? [
+                (parent.innerText || '').trim(),
+                parent.parentElement ? (parent.parentElement.innerText || '').trim() : '',
+                rawText,
+            ]
+            : [
+                rawText,
+                (parent.innerText || '').trim(),
+                parent.parentElement ? (parent.parentElement.innerText || '').trim() : '',
+            ];
+        let extracted = null;
+        for (const textCandidate of textCandidates) {
+            const m = textCandidate.match(fullInstructionRe);
+            if (m) {
+                const candidate = m[0].trim();
+                const body = stripTail(candidate.replace(prefixRe, ''));
+                if (body.length >= 1) {
+                    extracted = candidate;
+                    break;
+                }
+            }
+        }
+        if (!extracted) continue;
+
+        const found = findAncestorCard(parent);
+        if (!found) continue;
+        if (!bestMatch || extracted.length < bestMatch.instruction.length) {
+            bestMatch = { instruction: extracted, card: found.card, mediaNodes: found.mediaNodes };
+        }
+    }
+    if (!bestMatch) return { present: false };
+
+    const { instruction, card, mediaNodes } = bestMatch;
     mediaNodes.sort((a, b) => b.area - a.area);
     const image = mediaNodes[0];
 
-    // 刷新按钮：优先按 class/title/aria-label 识别，否则取卡片内位于主图之外、偏左下的小图标
+    // 刷新按钮：优先按 class/title/aria-label 识别，否则取卡片内主图左下方的独立小图标（兼容 img/canvas/svg/i/span/button）
     const refreshExplicit = [...card.querySelectorAll(
         '[class*="refresh"], [title*="刷新"], [aria-label*="刷新"], [class*="Reload"], [class*="reload"]'
     )].find(isVisible);
     let refresh = refreshExplicit ? toRect(refreshExplicit) : null;
     if (!refresh) {
-        const others = [...card.querySelectorAll('img, canvas, svg, i, span, div')]
+        const others = [...card.querySelectorAll('img, canvas, svg, button, a, i, span')]
             .filter(el => isVisible(el))
-            .map(el => ({ el, media: extractMedia(el), rect: toRect(el) }))
-            .filter(o => o.media && o.media.area < image.area * 0.15 && o.media.area >= 64)
-            .filter(o => o.rect.y > image.y + image.height * 0.6)
+            .map(el => ({ el, rect: toRect(el) }))
+            .filter(o => {
+                const area = o.rect.width * o.rect.height;
+                return (
+                    o.rect.width >= 10 &&
+                    o.rect.width <= 48 &&
+                    o.rect.height >= 10 &&
+                    o.rect.height <= 48 &&
+                    area >= 64 &&
+                    area < image.area * 0.15 &&
+                    o.rect.y >= image.y + image.height * 0.75 &&
+                    o.rect.x <= image.x + image.width * 0.5
+                );
+            })
             .sort((a, b) => a.rect.x - b.rect.x);
         if (others.length > 0) refresh = others[0].rect;
     }
@@ -218,6 +254,7 @@ _DETECT_CLICK_JS = r"""(() => {
         present: true,
         kind: 'click',
         instruction,
+        multiClick: /请(?:依次|按顺序)点击/.test(instruction),
         image: { tag: image.tag, src: image.src, x: image.x, y: image.y, width: image.width, height: image.height },
         refreshRect: refresh,
         boxText: (card.innerText || '').slice(0, 200),
@@ -262,15 +299,19 @@ class CaptchaHandler:
         if src.startswith("data:"):
             _, b64 = src.split(",", 1)
             return base64.b64decode(b64)
-        async with httpx.AsyncClient(timeout=15.0) as http:
-            resp = await http.get(src)
-            if resp.status_code == 200 and resp.content:
-                return resp.content
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as http:
+                resp = await http.get(src)
+                if resp.status_code == 200 and resp.content:
+                    return resp.content
+        except httpx.HTTPError as exc:
+            logger.debug("直接下载验证码图片失败，回退页面内 fetch: {}", exc)
         # 兜底：通过页面内 fetch 读取（继承页面 Cookie/Referer）
         data_url = await client.evaluate(
             space_name,
             f"""(async () => {{
                 const res = await fetch({src!r});
+                if (!res.ok) throw new Error('HTTP ' + res.status);
                 const buf = await res.arrayBuffer();
                 let binary = '';
                 const bytes = new Uint8Array(buf);
@@ -281,6 +322,14 @@ class CaptchaHandler:
         )
         return base64.b64decode(data_url)
 
+    @staticmethod
+    def _extract_data_url_mime(src: str) -> str | None:
+        if not src.startswith("data:"):
+            return None
+        header = src.split(",", 1)[0][5:]
+        mime = header.split(";", 1)[0].strip().lower()
+        return mime if mime.startswith("image/") else None
+
     async def handle_if_present(
         self,
         client: EgoBridgeClient,
@@ -288,25 +337,42 @@ class CaptchaHandler:
         page_label: str,
         context_tag: str = "",
     ) -> bool:
-        """检测并尝试解决验证码（优先滑块，其次多模态点选）。
+        """检测并尝试解决验证码（优先精准匹配点选，其次滑块，兼容二者切换）。
 
         Returns:
             True 表示检测到验证码且已成功通过；False 表示当前无验证码。
         Raises:
             CaptchaFailedError: 检测到验证码但超过最大重试次数仍未通过。
         """
-        info: dict[str, Any] = await client.evaluate(space_name, _DETECT_SLIDER_JS, page=page_label)
-        if not info or not info.get("present"):
-            # 非滑块：尝试按「点选类验证码」处理（如「请点击最小绿色球体」）
-            click_info: dict[str, Any] = await client.evaluate(
-                space_name, _DETECT_CLICK_JS, page=page_label
+        # 优先检测特征更明确的点选弹窗，避免被滑块通用容器选择器（.captcha-wrapper / 安全验证）抢占
+        click_info: dict[str, Any] = await client.evaluate(
+            space_name, _DETECT_CLICK_JS, page=page_label
+        )
+        if click_info and click_info.get("present"):
+            return await self._solve_click(
+                client, space_name, page_label, click_info, context_tag
             )
-            if click_info and click_info.get("present"):
-                return await self._solve_click(
-                    client, space_name, page_label, click_info, context_tag
-                )
+
+        slider_info: dict[str, Any] = await client.evaluate(
+            space_name, _DETECT_SLIDER_JS, page=page_label
+        )
+        if not slider_info or not slider_info.get("present"):
             return False
 
+        return await self._solve_slider(
+            client, space_name, page_label, slider_info, context_tag
+        )
+
+    async def _solve_slider(
+        self,
+        client: EgoBridgeClient,
+        space_name: str,
+        page_label: str,
+        info: dict[str, Any],
+        context_tag: str,
+        *,
+        allow_handoff: bool = True,
+    ) -> bool:
         logger.warning("[{}] 检测到滑块验证弹窗，开始自动识别处理...", context_tag or space_name)
 
         for attempt in range(1, self._max_attempts + 1):
@@ -315,6 +381,15 @@ class CaptchaHandler:
             handle_rect = info.get("handleRect")
 
             if not (bg and slider_img and handle_rect):
+                # 兜底：若该弹窗实为点选验证码，自动转交点选分支而非直接判无法识别
+                if allow_handoff:
+                    click_info: dict[str, Any] = await client.evaluate(
+                        space_name, _DETECT_CLICK_JS, page=page_label
+                    )
+                    if click_info and click_info.get("present"):
+                        return await self._solve_click(
+                            client, space_name, page_label, click_info, context_tag, allow_handoff=False
+                        )
                 await self._save_failure_shot(client, space_name, page_label, f"{context_tag}_unrecognized")
                 raise CaptchaFailedError(
                     f"检测到验证码弹窗但无法定位滑块元素（可能已升级为非滑块验证）: {info.get('boxText', '')}"
@@ -358,6 +433,18 @@ class CaptchaHandler:
 
             info = await client.evaluate(space_name, _DETECT_SLIDER_JS, page=page_label)
             if not info or not info.get("present"):
+                # 复检是否升级为点选验证码，防止误判通过
+                click_after: dict[str, Any] = await client.evaluate(
+                    space_name, _DETECT_CLICK_JS, page=page_label
+                )
+                if click_after and click_after.get("present"):
+                    if allow_handoff:
+                        logger.warning("[{}] 滑块后升级为点选验证码，转交点选求解...", context_tag or space_name)
+                        return await self._solve_click(
+                            client, space_name, page_label, click_after, context_tag, allow_handoff=False
+                        )
+                    await self._save_failure_shot(client, space_name, page_label, f"{context_tag}_escalated_click")
+                    raise CaptchaFailedError("滑块验证后再次升级为点选验证码，未能通过")
                 logger.info("[{}] 滑块验证通过（第 {} 次尝试）", context_tag or space_name, attempt)
                 return True
 
@@ -366,24 +453,7 @@ class CaptchaHandler:
             if refresh_rect and attempt < self._max_attempts:
                 rx = float(refresh_rect["x"]) + float(refresh_rect["width"]) / 2.0
                 ry = float(refresh_rect["y"]) + float(refresh_rect["height"]) / 2.0
-                await client.call(
-                    "cdp",
-                    {
-                        "space": space_name,
-                        "page": page_label,
-                        "method": "Input.dispatchMouseEvent",
-                        "params": {"type": "mousePressed", "x": rx, "y": ry, "button": "left", "clickCount": 1},
-                    },
-                )
-                await client.call(
-                    "cdp",
-                    {
-                        "space": space_name,
-                        "page": page_label,
-                        "method": "Input.dispatchMouseEvent",
-                        "params": {"type": "mouseReleased", "x": rx, "y": ry, "button": "left", "clickCount": 1},
-                    },
-                )
+                await self._click_xy(client, space_name, page_label, rx, ry)
                 await asyncio.sleep(1.2)
                 info = await client.evaluate(space_name, _DETECT_SLIDER_JS, page=page_label)
 
@@ -397,6 +467,8 @@ class CaptchaHandler:
         page_label: str,
         info: dict[str, Any],
         context_tag: str,
+        *,
+        allow_handoff: bool = True,
     ) -> bool:
         """处理点选类验证码：题面图片 -> VLM 归一化坐标 -> CDP 真实鼠标点击 -> 复检。"""
         tag = context_tag or space_name
@@ -415,20 +487,26 @@ class CaptchaHandler:
                 raise CaptchaFailedError(
                     f"检测到点选类验证码但无法定位题面: {info.get('boxText', '')}"
                 )
+            if info.get("multiClick"):
+                await self._save_failure_shot(client, space_name, page_label, f"{tag}_click_multiclick")
+                raise CaptchaFailedError(f"检测到多目标依次点选验证码，暂不支持自动求解: {instruction}")
 
             logger.warning(
                 "[{}] 点选验证码尝试 {}/{}: {}", tag, attempt, self._max_attempts, instruction
             )
             point = None
+            src = str(image["src"])
             try:
-                image_bytes = await self._load_image_bytes(
-                    client, space_name, page_label, str(image["src"])
-                )
-                point = await solver.solve(image_bytes, instruction)
+                image_bytes = await self._load_image_bytes(client, space_name, page_label, src)
+                mime = self._extract_data_url_mime(src)
+                point = await solver.solve(image_bytes, instruction, mime=mime)
             except VisionClickError as exc:
                 logger.warning("[{}] VLM 点选求解失败: {}", tag, exc)
-            except httpx.HTTPError as exc:
-                logger.warning("[{}] 题面图片下载失败: {}", tag, exc)
+                if not getattr(exc, "retryable", True):
+                    await self._save_failure_shot(client, space_name, page_label, f"{tag}_click_vlm_fatal")
+                    raise CaptchaFailedError(f"VLM 不可重试错误，终止点选尝试: {exc}") from exc
+            except Exception as exc:
+                logger.warning("[{}] 题面图片读取或求解异常: {}", tag, exc)
 
             if point is not None:
                 rect_x, rect_y = float(image["x"]), float(image["y"])
@@ -452,6 +530,18 @@ class CaptchaHandler:
 
             info = await client.evaluate(space_name, _DETECT_CLICK_JS, page=page_label)
             if not info or not info.get("present"):
+                # 复检是否切换为滑块验证码，防止误判通过
+                slider_after: dict[str, Any] = await client.evaluate(
+                    space_name, _DETECT_SLIDER_JS, page=page_label
+                )
+                if slider_after and slider_after.get("present"):
+                    if allow_handoff:
+                        logger.warning("[{}] 点选后切换为滑块验证码，转交滑块求解...", tag)
+                        return await self._solve_slider(
+                            client, space_name, page_label, slider_after, context_tag, allow_handoff=False
+                        )
+                    await self._save_failure_shot(client, space_name, page_label, f"{tag}_switched_slider")
+                    raise CaptchaFailedError("点选验证后切换为滑块验证码，未能通过")
                 logger.info("[{}] 点选验证码通过（第 {} 次尝试）", tag, attempt)
                 return True
 
@@ -461,11 +551,27 @@ class CaptchaHandler:
                 rx = float(refresh["x"]) + float(refresh["width"]) / 2.0
                 ry = float(refresh["y"]) + float(refresh["height"]) / 2.0
                 await self._click_xy(client, space_name, page_label, rx, ry)
-                await asyncio.sleep(1.3)
-                info = await client.evaluate(space_name, _DETECT_CLICK_JS, page=page_label)
-                if not info or not info.get("present"):
-                    logger.info("[{}] 点选验证码通过（第 {} 次尝试）", tag, attempt)
-                    return True
+                # 刷新后轮询等待新题面图片加载完成，避免因加载中短暂缺失图片而误判为「已通过」
+                refreshed: dict[str, Any] = {}
+                for wait_sec in (1.3, 0.8, 0.8):
+                    await asyncio.sleep(wait_sec)
+                    refreshed = await client.evaluate(space_name, _DETECT_CLICK_JS, page=page_label)
+                    if refreshed and refreshed.get("present"):
+                        break
+                if refreshed and refreshed.get("present"):
+                    info = refreshed
+                    continue
+                slider_after = await client.evaluate(space_name, _DETECT_SLIDER_JS, page=page_label)
+                if slider_after and slider_after.get("present"):
+                    if allow_handoff:
+                        logger.warning("[{}] 刷新点选后切换为滑块验证码，转交滑块求解...", tag)
+                        return await self._solve_slider(
+                            client, space_name, page_label, slider_after, context_tag, allow_handoff=False
+                        )
+                    await self._save_failure_shot(client, space_name, page_label, f"{tag}_refresh_slider")
+                    raise CaptchaFailedError("点选刷新后切换为滑块验证码，未能通过")
+                logger.info("[{}] 刷新后验证码弹窗已消失（第 {} 次尝试）", tag, attempt)
+                return True
 
         await self._save_failure_shot(client, space_name, page_label, f"{tag}_click_failed")
         raise CaptchaFailedError(f"点选验证码连续 {self._max_attempts} 次尝试均未通过")

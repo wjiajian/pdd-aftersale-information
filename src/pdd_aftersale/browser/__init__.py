@@ -2,7 +2,7 @@
 
 from .client import EgoBridgeClient, EgoBridgeError
 from .slider import SliderSolver, TrackPoint
-from .vision import ClickPoint, VisionClickError, VisionClickSolver
+from .vision import ClickPoint, VisionClickError, VisionClickSolver, detect_image_mime
 
 __all__ = [
     "EgoBridgeClient",
@@ -12,4 +12,5 @@ __all__ = [
     "ClickPoint",
     "VisionClickError",
     "VisionClickSolver",
+    "detect_image_mime",
 ]

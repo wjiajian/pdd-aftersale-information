@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -20,6 +22,23 @@ from pdd_aftersale.config import Settings
 
 class VisionClickError(RuntimeError):
     """多模态大模型调用失败或返回无法解析的坐标。"""
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def detect_image_mime(image_bytes: bytes, fallback: str = "image/png") -> str:
+    """根据图片魔数自动推断 MIME 类型，避免误标为 image/png 被严格网关拒绝。"""
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(image_bytes) >= 12 and image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    if image_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    return fallback
 
 
 @dataclass(frozen=True)
@@ -52,9 +71,52 @@ _SYSTEM_PROMPT = """你是一个验证码点选坐标定位器。用户会给你
 """
 
 
+def _to_number(value: Any, *, raw: str) -> float:
+    """将候选坐标值安全转换为有限浮点数，防止 None/bool/dict 触发未捕获异常。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise VisionClickError(f"模型返回坐标类型非法: {raw[:200]}")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise VisionClickError(f"模型返回坐标无法转为数字: {raw[:200]}") from exc
+    if not math.isfinite(num):
+        raise VisionClickError(f"模型返回非有限坐标: {raw[:200]}")
+    return num
+
+
+def _extract_pair_from_payload(payload: Any, *, raw: str) -> tuple[list[float], str] | None:
+    """从已解析的 JSON 对象或数组中提取坐标与理由；未包含坐标时返回 None。"""
+    if isinstance(payload, list):
+        if len(payload) < 2:
+            return None
+        return [_to_number(payload[0], raw=raw), _to_number(payload[1], raw=raw)], ""
+    if not isinstance(payload, dict):
+        return None
+
+    reason = str(payload.get("reason") or payload.get("description") or "")
+    for key in ("point", "click", "coords", "coordinates", "center", "position"):
+        value = payload.get(key)
+        if isinstance(value, (list, tuple)) and len(value) >= 2:
+            return [_to_number(value[0], raw=raw), _to_number(value[1], raw=raw)], reason
+        if isinstance(value, dict) and "x" in value and "y" in value:
+            return [_to_number(value["x"], raw=raw), _to_number(value["y"], raw=raw)], reason
+    if "x" in payload and "y" in payload:
+        return [_to_number(payload["x"], raw=raw), _to_number(payload["y"], raw=raw)], reason
+    # 兼容 bbox 形式：{"bbox_2d": [x1, y1, x2, y2]}
+    for key in ("bbox", "bbox_2d", "box"):
+        value = payload.get(key)
+        if isinstance(value, (list, tuple)) and len(value) == 4:
+            x1 = _to_number(value[0], raw=raw)
+            y1 = _to_number(value[1], raw=raw)
+            x2 = _to_number(value[2], raw=raw)
+            y2 = _to_number(value[3], raw=raw)
+            return [(x1 + x2) / 2.0, (y1 + y2) / 2.0], reason
+    return None
+
+
 def _parse_point_payload(text: str) -> tuple[list[float], str]:
     """从模型返回文本中提取坐标数组与理由，兼容多种常见返回格式。"""
-    if not text:
+    if not text or not text.strip():
         raise VisionClickError("模型返回为空")
 
     cleaned = text.strip()
@@ -63,52 +125,47 @@ def _parse_point_payload(text: str) -> tuple[list[float], str]:
     if fence:
         cleaned = fence.group(1).strip()
 
-    payload: Any = None
+    parsed_any = False
     for candidate in (cleaned, *_extract_json_objects(cleaned)):
         try:
             payload = json.loads(candidate)
-            break
         except Exception:
             continue
-    if payload is None:
-        # 兜底：直接抓取 [x, y] 或 x/y 字段
+        parsed_any = True
+        extracted = _extract_pair_from_payload(payload, raw=text)
+        if extracted is not None:
+            return extracted
+
+    if not parsed_any:
+        # 兜底：直接抓取 [x, y]
         pair = re.search(r"\[\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*\]", cleaned)
         if pair:
             return [float(pair.group(1)), float(pair.group(2))], ""
         raise VisionClickError(f"无法从模型返回中解析坐标: {text[:200]}")
 
-    if isinstance(payload, list):
-        return [float(v) for v in payload[:2]], ""
-    if not isinstance(payload, dict):
-        raise VisionClickError(f"模型返回结构异常: {text[:200]}")
-
-    reason = str(payload.get("reason") or payload.get("description") or "")
-    for key in ("point", "click", "coords", "coordinates", "center", "position"):
-        value = payload.get(key)
-        if isinstance(value, (list, tuple)) and len(value) >= 2:
-            return [float(value[0]), float(value[1])], reason
-        if isinstance(value, dict) and "x" in value and "y" in value:
-            return [float(value["x"]), float(value["y"])], reason
-    if "x" in payload and "y" in payload:
-        return [float(payload["x"]), float(payload["y"])], reason
-    # 兼容 bbox 形式：{"bbox_2d": [x1, y1, x2, y2]}
-    for key in ("bbox", "bbox_2d", "box"):
-        value = payload.get(key)
-        if isinstance(value, (list, tuple)) and len(value) == 4:
-            return [
-                (float(value[0]) + float(value[2])) / 2.0,
-                (float(value[1]) + float(value[3])) / 2.0,
-            ], reason
-    raise VisionClickError(f"模型返回缺少坐标字段: {text[:200]}")
+    raise VisionClickError(f"模型返回缺少有效坐标字段: {text[:200]}")
 
 
 def _extract_json_objects(text: str) -> list[str]:
-    """按大括号配对提取文本中的候选 JSON 片段。"""
+    """按大括号配对提取文本中的候选 JSON 片段（忽略字符串字面量内的花括号）。"""
     results: list[str] = []
     depth = 0
     start = -1
+    in_string = False
+    escaped = False
     for idx, ch in enumerate(text):
-        if ch == "{":
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            if depth > 0:
+                in_string = True
+        elif ch == "{":
             if depth == 0:
                 start = idx
             depth += 1
@@ -134,11 +191,14 @@ class VisionClickSolver:
         max_retries: int | None = None,
     ) -> None:
         cfg = settings or Settings()
-        self._base_url = (base_url or cfg.vlm_base_url).strip().rstrip("/")
+        raw_base_url = (base_url if base_url is not None else cfg.vlm_base_url).strip().rstrip("/")
+        if raw_base_url.endswith("/chat/completions"):
+            raw_base_url = raw_base_url[: -len("/chat/completions")].rstrip("/")
+        self._base_url = raw_base_url
         self._api_key = (api_key if api_key is not None else cfg.vlm_api_key).strip()
-        self._model = (model or cfg.vlm_model).strip()
+        self._model = (model if model is not None else cfg.vlm_model).strip()
         self._timeout = float(timeout if timeout is not None else cfg.vlm_timeout)
-        self._max_retries = int(max_retries if max_retries is not None else cfg.vlm_max_retries)
+        self._max_retries = max(1, int(max_retries if max_retries is not None else cfg.vlm_max_retries))
 
     @property
     def is_configured(self) -> bool:
@@ -153,7 +213,7 @@ class VisionClickSolver:
         image_bytes: bytes,
         instruction: str,
         *,
-        mime: str = "image/png",
+        mime: str | None = None,
     ) -> ClickPoint:
         """返回相对验证码图片的归一化点击坐标（0~1）。"""
         if not self.is_configured:
@@ -161,8 +221,9 @@ class VisionClickSolver:
                 "多模态大模型未配置，请设置 .env 中的 VLM_API_KEY / VLM_BASE_URL / VLM_MODEL"
             )
 
+        resolved_mime = mime or detect_image_mime(image_bytes)
         image_b64 = base64.b64encode(image_bytes).decode("ascii")
-        data_url = f"data:{mime};base64,{image_b64}"
+        data_url = f"data:{resolved_mime};base64,{image_b64}"
         user_text = (
             f"验证码指令：「{instruction.strip()}」\n"
             "请定位指令要求点击的目标中心点，按约定只返回 JSON。"
@@ -171,7 +232,7 @@ class VisionClickSolver:
         payload: dict[str, Any] = {
             "model": self._model,
             "temperature": 0.0,
-            "max_tokens": 256,
+            "max_tokens": 512,
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {
@@ -196,9 +257,10 @@ class VisionClickSolver:
                 async with httpx.AsyncClient(timeout=self._timeout) as http:
                     resp = await http.post(url, headers=headers, json=payload)
                 if resp.status_code != 200:
-                    raise VisionClickError(
-                        f"VLM HTTP {resp.status_code}: {resp.text[:300]}"
-                    )
+                    msg = f"VLM HTTP {resp.status_code}: {resp.text[:300]}"
+                    if resp.status_code in (400, 401, 403, 404):
+                        raise VisionClickError(msg, retryable=False)
+                    raise VisionClickError(msg)
                 data = resp.json()
                 content = _extract_message_text(data)
                 pair, reason = _parse_point_payload(content)
@@ -211,11 +273,22 @@ class VisionClickSolver:
                     point.reason,
                 )
                 return point
-            except (httpx.HTTPError, VisionClickError, ValueError, KeyError) as exc:
+            except VisionClickError as exc:
+                if not exc.retryable:
+                    raise
                 last_error = exc
                 logger.warning(
                     "VLM 点选识别第 {}/{} 次失败: {}", attempt, self._max_retries, exc
                 )
+                if attempt < self._max_retries:
+                    await asyncio.sleep(min(1.5 * attempt, 4.0))
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError) as exc:
+                last_error = exc
+                logger.warning(
+                    "VLM 点选识别第 {}/{} 次失败: {}", attempt, self._max_retries, exc
+                )
+                if attempt < self._max_retries:
+                    await asyncio.sleep(min(1.5 * attempt, 4.0))
         raise VisionClickError(f"VLM 点选识别失败（已重试 {self._max_retries} 次）: {last_error}")
 
     @staticmethod
@@ -239,21 +312,25 @@ def _extract_message_text(data: dict[str, Any]) -> str:
         raise VisionClickError(f"VLM 响应缺少 choices: {str(data)[:300]}")
     message = choices[0].get("message") or {}
     content = message.get("content")
+    text: str | None = None
     if isinstance(content, str):
-        return content
-    if isinstance(content, list):
+        text = content
+    elif isinstance(content, list):
         parts: list[str] = []
         for item in content:
             if isinstance(item, str):
                 parts.append(item)
             elif isinstance(item, dict):
-                text = item.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "".join(parts)
-    if content is None:
-        # 部分网关把文本放在 reasoning_content
-        alt = message.get("reasoning_content")
-        if isinstance(alt, str):
-            return alt
+                piece = item.get("text")
+                if isinstance(piece, str):
+                    parts.append(piece)
+        text = "".join(parts)
+    if text is not None and text.strip():
+        return text
+    # 部分推理/思考模型或网关会把文本放在 reasoning_content，且 content 为空串或 None
+    alt = message.get("reasoning_content")
+    if isinstance(alt, str) and alt.strip():
+        return alt
+    if text is not None:
+        return text
     raise VisionClickError(f"无法解析 VLM 响应文本: {str(data)[:300]}")
