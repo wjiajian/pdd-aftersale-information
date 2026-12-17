@@ -19,6 +19,21 @@ class CaptchaFailedError(RuntimeError):
 
 
 
+# 轻量快速预检：用于后台守卫高频低开销轮询，仅在疑似存在验证码弹窗时再触发完整 DOM 检测
+_QUICK_DETECT_CAPTCHA_JS = r"""(() => {
+    const pddBox = document.querySelector('.captcha-wrapper__slider, .captcha-wrapper');
+    if (pddBox) {
+        const st = window.getComputedStyle(pddBox);
+        const r = pddBox.getBoundingClientRect();
+        if (st.display !== 'none' && st.visibility !== 'hidden' && Number(st.opacity) !== 0 && r.width > 5 && r.height > 5) {
+            return true;
+        }
+    }
+    const text = document.body ? (document.body.innerText || '') : '';
+    return /请(?:依次|按顺序)?点击|请向右滑块完成拼图|向右滑动|拖动滑块|完成拼图|安全验证|人机验证/.test(text);
+})()"""
+
+
 _DETECT_SLIDER_JS = r"""(() => {
     const keywords = ['请向右滑块完成拼图', '向右滑动', '拖动滑块', '完成拼图', '安全验证', '人机验证'];
     const clickInstructionRe = /请(?:依次|按顺序)?点击/;
@@ -150,6 +165,7 @@ _DETECT_CLICK_JS = r"""(() => {
         if (!isVisible(el)) return null;
         let src = null;
         if (el.tagName === 'IMG') {
+            if (!el.complete || el.naturalWidth === 0) return null;
             src = el.currentSrc || el.src || null;
         } else if (el.tagName === 'CANVAS') {
             try { src = el.toDataURL('image/png'); } catch { src = null; }
@@ -160,10 +176,10 @@ _DETECT_CLICK_JS = r"""(() => {
     };
 
     const prefixRe = /请(?:依次|按顺序)?点击/;
-    const fullInstructionRe = /请(?:依次|按顺序)?点击[^\n]{1,40}/;
+    const fullInstructionRe = /请(?:依次|按顺序)?点击[^\n]{1,60}/;
     const findAncestorCard = (anchorEl) => {
         let el = anchorEl;
-        for (let i = 0; i < 8 && el && el !== document.body; i += 1) {
+        for (let i = 0; i < 10 && el && el !== document.body; i += 1) {
             if (isVisible(el)) {
                 const media = [...el.querySelectorAll('img, canvas')]
                     .map(extractMedia)
@@ -295,6 +311,14 @@ class CaptchaHandler:
         else:
             logger.debug(message, *args)
 
+    def _log_handoff_to_click(
+        self, click_info: dict[str, Any], fallback_tag: str, trace: dict[str, Any] | None
+    ) -> None:
+        display_tag = str((trace or {}).get("display_tag") or fallback_tag)
+        instruction = str(click_info.get("instruction") or "").strip()
+        extra = f" (题面={instruction})" if instruction else ""
+        logger.warning("[{}] 滑块升级为点选验证码，转交点选求解{}", display_tag, extra)
+
     def _get_click_solver(self) -> VisionClickSolver:
         if self._click_solver is None and not self._click_solver_ready:
             self._click_solver = VisionClickSolver(self._settings)
@@ -344,6 +368,16 @@ class CaptchaHandler:
         mime = header.split(";", 1)[0].strip().lower()
         return mime if mime.startswith("image/") else None
 
+    async def quick_has_captcha(
+        self,
+        client: EgoBridgeClient,
+        space_name: str,
+        page_label: str,
+    ) -> bool:
+        """轻量级预检当前页面是否疑似存在验证码弹窗，供后台守卫低开销轮询使用。"""
+        result = await client.evaluate(space_name, _QUICK_DETECT_CAPTCHA_JS, page=page_label)
+        return bool(result)
+
     async def handle_if_present(
         self,
         client: EgoBridgeClient,
@@ -373,42 +407,23 @@ class CaptchaHandler:
             if not slider_info or not slider_info.get("present"):
                 return False
 
-        trace: dict[str, Any] = {"kinds": [], "attempts": 0, "instruction": ""}
-        display_tag = shop_name or context_tag or space_name
-        try:
+        trace: dict[str, Any] = {"kinds": [], "attempts": 0, "instruction": "", "display_tag": shop_name or context_tag or space_name}
+        display_tag = trace["display_tag"]
+        if not self._debug:
             if is_click:
-                passed = await self._solve_click(
-                    client, space_name, page_label, click_info, context_tag, trace=trace
-                )
+                first_instruction = str(click_info.get("instruction") or "").strip()
+                extra = f" (题面={first_instruction})" if first_instruction else ""
+                logger.warning("[{}] 遇到点选验证码，开始自动处理{}", display_tag, extra)
             else:
-                assert slider_info is not None
-                passed = await self._solve_slider(
-                    client, space_name, page_label, slider_info, context_tag, trace=trace
-                )
-        except CaptchaFailedError as exc:
-            if not self._debug:
-                kind_label = "->".join(trace["kinds"]) or ("点选" if is_click else "滑块")
-                logger.warning(
-                    "[{}] 遇到{}验证码，自动过检失败 (尝试{}次): {}",
-                    display_tag,
-                    kind_label,
-                    trace["attempts"],
-                    exc,
-                )
-            raise
-
-        if passed and not self._debug:
-            kind_label = "->".join(trace["kinds"]) or ("点选" if is_click else "滑块")
-            instruction = str(trace.get("instruction") or "").strip()
-            extra = f", 题面={instruction}" if instruction else ""
-            logger.warning(
-                "[{}] 遇到{}验证码，已自动通过 (尝试{}次{})",
-                display_tag,
-                kind_label,
-                trace["attempts"],
-                extra,
+                logger.warning("[{}] 遇到滑块验证码，开始自动处理...", display_tag)
+        if is_click:
+            return await self._solve_click(
+                client, space_name, page_label, click_info, context_tag, trace=trace
             )
-        return passed
+        assert slider_info is not None
+        return await self._solve_slider(
+            client, space_name, page_label, slider_info, context_tag, trace=trace
+        )
 
     async def _solve_slider(
         self,
@@ -490,30 +505,60 @@ class CaptchaHandler:
             )
             await asyncio.sleep(1.5)
 
+            # 拖动后先检查是否已切换为点选验证码，再检查滑块是否残留，避免被旧容器抢占
+            click_after: dict[str, Any] = await client.evaluate(
+                space_name, _DETECT_CLICK_JS, page=page_label
+            )
+            if click_after and click_after.get("present"):
+                if allow_handoff:
+                    self._log_handoff_to_click(click_after, context_tag or space_name, trace)
+                    return await self._solve_click(
+                        client,
+                        space_name,
+                        page_label,
+                        click_after,
+                        context_tag,
+                        allow_handoff=False,
+                        trace=trace,
+                    )
+                await self._save_failure_shot(client, space_name, page_label, f"{context_tag}_escalated_click")
+                raise CaptchaFailedError("滑块验证后再次升级为点选验证码，未能通过")
+
             info = await client.evaluate(space_name, _DETECT_SLIDER_JS, page=page_label)
             if not info or not info.get("present"):
-                # 复检是否升级为点选验证码，防止误判通过
-                click_after: dict[str, Any] = await client.evaluate(
-                    space_name, _DETECT_CLICK_JS, page=page_label
-                )
-                if click_after and click_after.get("present"):
-                    if allow_handoff:
-                        self._log_detail_warning(
-                            "[{}] 滑块后升级为点选验证码，转交点选求解...", context_tag or space_name
+                # 滑块消失后短暂轮询（最长约 3.9s），防止延迟加载的二级点选验证码被漏检误判通过
+                for wait_sec in (0.6, 0.8, 1.0):
+                    await asyncio.sleep(wait_sec)
+                    click_after = await client.evaluate(
+                        space_name, _DETECT_CLICK_JS, page=page_label
+                    )
+                    if click_after and click_after.get("present"):
+                        if allow_handoff:
+                            self._log_handoff_to_click(click_after, context_tag or space_name, trace)
+                            return await self._solve_click(
+                                client,
+                                space_name,
+                                page_label,
+                                click_after,
+                                context_tag,
+                                allow_handoff=False,
+                                trace=trace,
+                            )
+                        await self._save_failure_shot(
+                            client, space_name, page_label, f"{context_tag}_escalated_click"
                         )
-                        return await self._solve_click(
-                            client,
-                            space_name,
-                            page_label,
-                            click_after,
-                            context_tag,
-                            allow_handoff=False,
-                            trace=trace,
-                        )
-                    await self._save_failure_shot(client, space_name, page_label, f"{context_tag}_escalated_click")
-                    raise CaptchaFailedError("滑块验证后再次升级为点选验证码，未能通过")
-                self._log_detail_info("[{}] 滑块验证通过（第 {} 次尝试）", context_tag or space_name, attempt)
-                return True
+                        raise CaptchaFailedError("滑块验证后再次升级为点选验证码，未能通过")
+                    recheck_slider = await client.evaluate(
+                        space_name, _DETECT_SLIDER_JS, page=page_label
+                    )
+                    if recheck_slider and recheck_slider.get("present"):
+                        info = recheck_slider
+                        break
+                if not info or not info.get("present"):
+                    self._log_detail_info(
+                        "[{}] 滑块验证通过（第 {} 次尝试）", context_tag or space_name, attempt
+                    )
+                    return True
 
             # 若有刷新按钮则点一下换新图再试
             refresh_rect = info.get("refreshRect")
@@ -583,26 +628,53 @@ class CaptchaHandler:
                 self._log_detail_warning("[{}] 题面图片读取或求解异常: {}", tag, exc)
 
             if point is not None:
-                rect_x, rect_y = float(image["x"]), float(image["y"])
-                rect_w, rect_h = float(image["width"]), float(image["height"])
-                # 收窄随机抖动（上限 ±1px / ±0.4%），防止将小目标（如最小球体）抖出边界
-                jitter_x = min(1.0, rect_w * 0.004)
-                jitter_y = min(1.0, rect_h * 0.004)
-                click_x = rect_x + point.x_ratio * rect_w + random.uniform(-jitter_x, jitter_x)
-                click_y = rect_y + point.y_ratio * rect_h + random.uniform(-jitter_y, jitter_y)
-                click_x = min(max(click_x, rect_x + 2), rect_x + rect_w - 2)
-                click_y = min(max(click_y, rect_y + 2), rect_y + rect_h - 2)
-                self._log_detail_info(
-                    "[{}] 点选落点 (x={:.1f}, y={:.1f}) ratio=({:.3f}, {:.3f}) 理由={}",
-                    tag,
-                    click_x,
-                    click_y,
-                    point.x_ratio,
-                    point.y_ratio,
-                    point.reason,
+                # VLM 推理期间窗口可能被还原/最大化，点击前重读实时坐标框避免点偏
+                live_info: dict[str, Any] = await client.evaluate(
+                    space_name, _DETECT_CLICK_JS, page=page_label
                 )
-                await self._click_xy(client, space_name, page_label, click_x, click_y)
-                await asyncio.sleep(1.8)
+                if not live_info or not live_info.get("present"):
+                    slider_after = await client.evaluate(
+                        space_name, _DETECT_SLIDER_JS, page=page_label
+                    )
+                    if not (slider_after and slider_after.get("present")):
+                        self._log_detail_info("[{}] 点选验证码在推理期间已消失（第 {} 次尝试）", tag, attempt)
+                        return True
+                    info = {}
+                else:
+                    live_instruction = str(live_info.get("instruction") or "").strip()
+                    live_image = live_info.get("image") or {}
+                    if live_instruction and live_instruction != instruction:
+                        self._log_detail_warning(
+                            "[{}] 点选题面已变化 ({} -> {})，改用新题面重算",
+                            tag,
+                            instruction,
+                            live_instruction,
+                        )
+                        info = live_info
+                        continue
+                    if live_image.get("width") and live_image.get("height"):
+                        image = live_image
+
+                    rect_x, rect_y = float(image["x"]), float(image["y"])
+                    rect_w, rect_h = float(image["width"]), float(image["height"])
+                    # 收窄随机抖动（上限 ±1px / ±0.4%），防止将小目标（如最小球体）抖出边界
+                    jitter_x = min(1.0, rect_w * 0.004)
+                    jitter_y = min(1.0, rect_h * 0.004)
+                    click_x = rect_x + point.x_ratio * rect_w + random.uniform(-jitter_x, jitter_x)
+                    click_y = rect_y + point.y_ratio * rect_h + random.uniform(-jitter_y, jitter_y)
+                    click_x = min(max(click_x, rect_x + 2), rect_x + rect_w - 2)
+                    click_y = min(max(click_y, rect_y + 2), rect_y + rect_h - 2)
+                    self._log_detail_info(
+                        "[{}] 点选落点 (x={:.1f}, y={:.1f}) ratio=({:.3f}, {:.3f}) 理由={}",
+                        tag,
+                        click_x,
+                        click_y,
+                        point.x_ratio,
+                        point.y_ratio,
+                        point.reason,
+                    )
+                    await self._click_xy(client, space_name, page_label, click_x, click_y)
+                    await asyncio.sleep(1.8)
 
             info = await client.evaluate(space_name, _DETECT_CLICK_JS, page=page_label)
             if not info or not info.get("present"):

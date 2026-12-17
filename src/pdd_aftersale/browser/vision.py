@@ -232,7 +232,7 @@ class VisionClickSolver:
         payload: dict[str, Any] = {
             "model": self._model,
             "temperature": 0.0,
-            "max_tokens": 512,
+            "max_tokens": 1536,
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {

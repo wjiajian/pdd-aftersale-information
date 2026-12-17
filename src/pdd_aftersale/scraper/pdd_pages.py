@@ -14,7 +14,7 @@ from loguru import logger
 from pdd_aftersale.browser import EgoBridgeClient
 from pdd_aftersale.config import ShopConfig
 from pdd_aftersale.db.repository import AftersaleTaskRow, ScrapedAftersaleData
-from pdd_aftersale.scraper.captcha import CaptchaHandler
+from pdd_aftersale.scraper.captcha import CaptchaFailedError, CaptchaHandler
 
 AFTERSALE_DETAIL_PATH_TPL = "/aftersales-ssr/detail?id={aftersale_id}&orderSn={order_id}"
 ORDER_LIST_URL = "https://mms.pinduoduo.com/orders/list?tab=0"
@@ -256,6 +256,8 @@ class PddShopScraper:
         captcha_handler: CaptchaHandler | None = None,
         debug: bool = False,
         initial_sku_cache: dict[tuple[str, str], tuple[str, str, str]] | None = None,
+        watchdog_interval: float = 1.0,
+        enable_watchdog: bool = True,
     ) -> None:
         self._client = client
         self._shop = shop
@@ -264,6 +266,13 @@ class PddShopScraper:
         self._space_name = shop.space_name
         self._order_page = "p1"
         self._opened = False
+        self._watchdog_interval = max(0.02, float(watchdog_interval))
+        self._enable_watchdog = enable_watchdog
+        self._page_lock = asyncio.Lock()
+        self._active_pages: list[str] = []
+        self._captcha_error: CaptchaFailedError | None = None
+        self._captcha_solved_events: dict[str, int] = {}
+        self._watchdog_task: asyncio.Task[None] | None = None
         self._order_cache: dict[tuple[str, str], OrderProductResult] = {}
         self._sku_cache: dict[tuple[str, str], OrderProductResult] = {
             k: OrderProductResult(product_name=v[0], product_id=v[1], item_id=v[2], found=True)
@@ -280,14 +289,124 @@ class PddShopScraper:
     def space_name(self) -> str:
         return self._space_name
 
+    def raise_if_captcha_failed(self) -> None:
+        """若后台验证码守卫已遭遇不可恢复的过检失败，立即向主流程抛出以触发店铺熔断。"""
+        if self._captcha_error is not None:
+            raise self._captcha_error
+
+    def _start_watchdog(self) -> None:
+        if not self._enable_watchdog:
+            return
+        if self._watchdog_task is not None and not self._watchdog_task.done():
+            return
+        self._watchdog_task = asyncio.create_task(
+            self._captcha_watchdog_loop(),
+            name=f"captcha-watchdog-{self._shop.shop_id}",
+        )
+
+    async def _stop_watchdog(self) -> None:
+        task = self._watchdog_task
+        self._watchdog_task = None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+    async def _check_captcha_on_page(self, page_label: str, context_tag: str) -> bool:
+        """在互斥锁保护下检测并求解指定页面的验证码，避免与后台守卫或主流程键鼠操作冲突。"""
+        self.raise_if_captcha_failed()
+        async with self._page_lock:
+            self.raise_if_captcha_failed()
+            solved = await self._captcha.handle_if_present(
+                self._client,
+                self._space_name,
+                page_label,
+                context_tag,
+                shop_name=self._shop.shop_name,
+            )
+            if solved:
+                self._captcha_solved_events[page_label] = (
+                    self._captcha_solved_events.get(page_label, 0) + 1
+                )
+            return solved
+
+    async def _captcha_watchdog_loop(self) -> None:
+        """每店铺独立的后台异步验证码守卫：定时轻量巡检所有活跃页面，发现验证码后持锁过检。"""
+        try:
+            while self._opened and self._captcha_error is None:
+                await asyncio.sleep(self._watchdog_interval)
+                if not self._opened or self._captcha_error is not None:
+                    break
+
+                pages = list(self._active_pages)
+                for page_label in pages:
+                    if not self._opened or self._captcha_error is not None:
+                        break
+                    # 主流程或上一轮正在持锁操作页面/求解验证码时跳过本拍，避免排队干扰
+                    if self._page_lock.locked():
+                        break
+                    try:
+                        async with self._page_lock:
+                            if not self._opened or page_label not in self._active_pages:
+                                continue
+                            has_captcha = True
+                            quick_fn = getattr(self._captcha, "quick_has_captcha", None)
+                            if callable(quick_fn):
+                                has_captcha = bool(
+                                    await quick_fn(self._client, self._space_name, page_label)
+                                )
+                            if not has_captcha:
+                                continue
+                            solved = await self._captcha.handle_if_present(
+                                self._client,
+                                self._space_name,
+                                page_label,
+                                f"{self._shop.shop_id}_watchdog_{page_label}",
+                                shop_name=self._shop.shop_name,
+                            )
+                            if solved:
+                                self._captcha_solved_events[page_label] = (
+                                    self._captcha_solved_events.get(page_label, 0) + 1
+                                )
+                                if not self._debug:
+                                    try:
+                                        await self._client.minimize_window(
+                                            self._space_name, page=self._order_page
+                                        )
+                                    except Exception:
+                                        pass
+                    except asyncio.CancelledError:
+                        raise
+                    except CaptchaFailedError as exc:
+                        self._captcha_error = exc
+                        return
+                    except Exception as exc:
+                        logger.debug(
+                            "[{}] 后台验证码守卫巡检忽略瞬时异常 ({}): {}",
+                            self._shop.shop_name,
+                            page_label,
+                            exc,
+                        )
+        except asyncio.CancelledError:
+            raise
+
     async def open(self) -> None:
-        """初始化店铺专属 TaskSpace，并打开唯一的常驻订单查询页 p1。"""
+        """初始化店铺专属 TaskSpace，并打开唯一的常驻订单查询页 p1，同时启动后台验证码守卫。"""
         await self._client.ensure_space(
             self._space_name,
             profile_id=self._shop.profile_id,
             minimize=(not self._debug),
         )
         self._opened = True
+        self._captcha_error = None
+        self._captcha_solved_events.clear()
+        self._active_pages = [self._order_page]
 
         await self._client.deny_permissions(self._space_name, origin="https://mms.pinduoduo.com")
 
@@ -307,15 +426,11 @@ class PddShopScraper:
             options={"waitUntil": "domcontentloaded", "timeout": 30000},
         )
         await self._ensure_logged_in(self._order_page)
-        await self._captcha.handle_if_present(
-            self._client,
-            self._space_name,
-            self._order_page,
-            f"{self._shop.shop_id}_init_order",
-            shop_name=self._shop.shop_name,
-        )
+        self._start_watchdog()
+        await self._check_captcha_on_page(self._order_page, f"{self._shop.shop_id}_init_order")
         await self._wait_for_order_page_ready(timeout=20.0)
-        await self._dismiss_non_captcha_overlays()
+        async with self._page_lock:
+            await self._dismiss_non_captcha_overlays()
 
         if not self._debug:
             try:
@@ -332,10 +447,12 @@ class PddShopScraper:
         )
 
     async def close(self) -> None:
-        """结束并关闭本店铺的 TaskSpace。"""
-        if not self._opened:
+        """停止后台验证码守卫并关闭本店铺的 TaskSpace。"""
+        if not self._opened and self._watchdog_task is None:
             return
         self._opened = False
+        await self._stop_watchdog()
+        self._active_pages.clear()
         try:
             await self._client.finish_space(self._space_name, keep=[])
         except Exception as exc:
@@ -352,17 +469,19 @@ class PddShopScraper:
         """严格校验订单编号输入框与查询按钮均已渲染就绪。"""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            ready = await self._client.evaluate(
-                self._space_name,
-                """(() => {
-                    const inp = document.querySelector('input[placeholder="请输入完整订单编号"]');
-                    const btn = [...document.querySelectorAll('button')].find(
-                        b => (b.innerText || '').trim() === '查询'
-                    );
-                    return Boolean(inp && btn);
-                })()""",
-                page=self._order_page,
-            )
+            await self._check_captcha_on_page(self._order_page, f"{self._shop.shop_id}_init_order")
+            async with self._page_lock:
+                ready = await self._client.evaluate(
+                    self._space_name,
+                    """(() => {
+                        const inp = document.querySelector('input[placeholder="请输入完整订单编号"]');
+                        const btn = [...document.querySelectorAll('button')].find(
+                            b => (b.innerText || '').trim() === '查询'
+                        );
+                        return Boolean(inp && btn);
+                    })()""",
+                    page=self._order_page,
+                )
             if ready:
                 return
             await self._ensure_logged_in(self._order_page)
@@ -371,6 +490,7 @@ class PddShopScraper:
 
     async def scrape_row(self, row: AftersaleTaskRow) -> ScrapedAftersaleData:
         """针对单条售后记录，严格校验并提取全部 5 个字段。"""
+        self.raise_if_captcha_failed()
         aftersale_res = await self.fetch_aftersale_detail(
             aftersale_id=row.aftersale_id,
             order_id=row.order_id,
@@ -385,6 +505,7 @@ class PddShopScraper:
             goods_id=row.goods_id,
             sku_info=row.sku_info,
         )
+        self.raise_if_captcha_failed()
 
         product_name = order_res.product_name or aftersale_res.goods_name
         if not product_name:
@@ -408,6 +529,10 @@ class PddShopScraper:
 
         dom_fallback_result: AftersaleDetailResult | None = None
         for attempt in range(2):
+            self.raise_if_captcha_failed()
+            # 若后台守卫正在解验证码，等待解完再发起 SSR fetch
+            async with self._page_lock:
+                self.raise_if_captcha_failed()
             path = AFTERSALE_DETAIL_PATH_TPL.format(aftersale_id=aftersale_id, order_id=order_id)
             resp = await self._client.page_fetch(
                 self._space_name,
@@ -668,8 +793,10 @@ class PddShopScraper:
             (tab_ok, structured_result, dom_fallback_result)
         """
         detail_url = f"https://mms.pinduoduo.com{AFTERSALE_DETAIL_PATH_TPL.format(aftersale_id=aftersale_id, order_id=order_id)}"
-        tab = await self._client.new_page(self._space_name)
-        temp_label = str(tab["label"])
+        async with self._page_lock:
+            self.raise_if_captcha_failed()
+            tab = await self._client.new_page(self._space_name)
+            temp_label = str(tab["label"])
         aftersale_js = json.dumps(aftersale_id)
         try:
             await self._client.goto(
@@ -679,69 +806,77 @@ class PddShopScraper:
                 options={"waitUntil": "domcontentloaded", "timeout": 30000},
             )
             await self._ensure_logged_in(temp_label)
+            async with self._page_lock:
+                if temp_label not in self._active_pages:
+                    self._active_pages.insert(0, temp_label)
+                solved_baseline = self._captcha_solved_events.get(temp_label, 0)
 
-            # 等待验证码弹窗或正常售后详情渲染出现（最多 8 秒）
-            deadline = time.monotonic() + 8.0
+            # 等待验证码弹窗或正常售后详情渲染出现（最多 12 秒，兼顾延迟弹出的验证码）
+            deadline = time.monotonic() + 12.0
             captcha_solved = False
             captcha_grace_deadline: float | None = None
             while time.monotonic() < deadline:
-                if not captcha_solved:
-                    solved = await self._captcha.handle_if_present(
-                        self._client,
-                        self._space_name,
-                        temp_label,
-                        f"{self._shop.shop_id}_as_captcha_{aftersale_id}",
-                        shop_name=self._shop.shop_name,
-                    )
-                    if solved:
-                        captcha_solved = True
-                        # 验证码通过后给页面最多 2.5 秒完成 CSR 渲染，便于顺带提取或确认已解除风控
-                        captcha_grace_deadline = min(deadline, time.monotonic() + 2.5)
-                        await asyncio.sleep(0.5)
-
-                ready = await self._client.evaluate(
-                    self._space_name,
-                    f"""(() => {{
-                        const targetId = {aftersale_js};
-                        const nextDetail = window.__NEXT_DATA__?.props?.pageProps?.mmsNodeData?.aftersaleDetail;
-                        if (nextDetail && typeof nextDetail === 'object' && String(nextDetail.id || '').trim() === targetId) {{
-                            return true;
-                        }}
-                        const t = document.body.innerText || '';
-                        const mType = t.match(/售后类型[：:]\\s*([^\\r\\n]+)/);
-                        const aftersaleType = mType ? mType[1].trim() : '';
-                        const invalidPrefixes = ['申请原因', '发货物流', '发货快递', '订单编号', '售后状态'];
-                        const hasValidType = Boolean(
-                            aftersaleType &&
-                            aftersaleType !== '-' &&
-                            aftersaleType !== '--' &&
-                            !invalidPrefixes.some(p => aftersaleType.startsWith(p))
-                        );
-                        return hasValidType && t.includes(targetId);
-                    }})()""",
-                    page=temp_label,
+                solved_here = await self._check_captcha_on_page(
+                    temp_label, f"{self._shop.shop_id}_as_captcha_{aftersale_id}"
                 )
+                current_solved_count = self._captcha_solved_events.get(temp_label, 0)
+                if solved_here or current_solved_count > solved_baseline:
+                    solved_baseline = current_solved_count
+                    captcha_solved = True
+                    # 验证码通过后给页面最多 4.0 秒完成 CSR 渲染，避免求解耗时耗尽原 deadline；
+                    # 若期间再弹出二级点选验证码，下一轮循环与后台守卫仍会继续检测处理。
+                    captcha_grace_deadline = time.monotonic() + 4.0
+                    deadline = max(deadline, captcha_grace_deadline)
+                    await asyncio.sleep(0.5)
+
+                async with self._page_lock:
+                    ready = await self._client.evaluate(
+                        self._space_name,
+                        f"""(() => {{
+                            const targetId = {aftersale_js};
+                            const nextDetail = window.__NEXT_DATA__?.props?.pageProps?.mmsNodeData?.aftersaleDetail;
+                            if (nextDetail && typeof nextDetail === 'object' && String(nextDetail.id || '').trim() === targetId) {{
+                                return true;
+                            }}
+                            const t = document.body.innerText || '';
+                            const mType = t.match(/售后类型[：:]\\s*([^\\r\\n]+)/);
+                            const aftersaleType = mType ? mType[1].trim() : '';
+                            const invalidPrefixes = ['申请原因', '发货物流', '发货快递', '订单编号', '售后状态'];
+                            const hasValidType = Boolean(
+                                aftersaleType &&
+                                aftersaleType !== '-' &&
+                                aftersaleType !== '--' &&
+                                !invalidPrefixes.some(p => aftersaleType.startsWith(p))
+                            );
+                            return hasValidType && t.includes(targetId);
+                        }})()""",
+                        page=temp_label,
+                    )
                 if ready:
                     # 稍等片刻让协商详情/聊天图等异步子区块稳定后再读取
                     await asyncio.sleep(0.3)
-                    structured_res, dom_res = await self._extract_aftersale_from_tab(
-                        temp_label, aftersale_id, order_id
-                    )
+                    async with self._page_lock:
+                        structured_res, dom_res = await self._extract_aftersale_from_tab(
+                            temp_label, aftersale_id, order_id
+                        )
                     return True, structured_res, dom_res
                 if captcha_solved and captcha_grace_deadline is not None and time.monotonic() >= captcha_grace_deadline:
                     return True, None, None
                 await asyncio.sleep(0.4)
             return captcha_solved, None, None
         finally:
-            try:
-                await self._client.close_page(self._space_name, temp_label)
-            except Exception as exc:
-                logger.debug("[{}] 关闭临时售后页失败: {}", self._shop.shop_name, exc)
-            if not self._debug:
+            async with self._page_lock:
+                if temp_label in self._active_pages:
+                    self._active_pages.remove(temp_label)
                 try:
-                    await self._client.minimize_window(self._space_name, page=self._order_page)
-                except Exception:
-                    pass
+                    await self._client.close_page(self._space_name, temp_label)
+                except Exception as exc:
+                    logger.debug("[{}] 关闭临时售后页失败: {}", self._shop.shop_name, exc)
+                if not self._debug:
+                    try:
+                        await self._client.minimize_window(self._space_name, page=self._order_page)
+                    except Exception:
+                        pass
 
     async def _solve_aftersale_captcha_via_tab(self, aftersale_id: str, order_id: str) -> bool:
         """向后兼容封装：仅返回临时页是否过检或正常渲染。"""
@@ -768,17 +903,13 @@ class PddShopScraper:
             return self._order_cache[cache_key]
 
         self.order_page_queries += 1
+        self.raise_if_captcha_failed()
         await self._ensure_logged_in(self._order_page)
-        await self._captcha.handle_if_present(
-            self._client,
-            self._space_name,
-            self._order_page,
-            f"{self._shop.shop_id}_order_{order_id}",
-            shop_name=self._shop.shop_name,
-        )
+        await self._check_captcha_on_page(self._order_page, f"{self._shop.shop_id}_order_{order_id}")
 
         # 先移开鼠标收起可能残留的悬浮框
-        await self._move_mouse_cdp(self._order_page, 5.0, 5.0)
+        async with self._page_lock:
+            await self._move_mouse_cdp(self._order_page, 5.0, 5.0)
 
         # 1. 填入订单号并严格校验输入框值已生效
         await self._fill_and_verify_order_input(order_id)
@@ -954,14 +1085,21 @@ class PddShopScraper:
         """填写订单编号并严格验证输入框值与目标一致。"""
         actual: Any = ""
         for attempt in range(2):
+            self.raise_if_captcha_failed()
             try:
-                await self._client.fill(
-                    self._space_name,
-                    ORDER_SEARCH_INPUT,
-                    order_id,
-                    page=self._order_page,
-                    options={"clearFirst": True},
-                )
+                async with self._page_lock:
+                    await self._client.fill(
+                        self._space_name,
+                        ORDER_SEARCH_INPUT,
+                        order_id,
+                        page=self._order_page,
+                        options={"clearFirst": True},
+                    )
+                    actual = await self._client.evaluate(
+                        self._space_name,
+                        """(document.querySelector('input[placeholder="请输入完整订单编号"]')?.value || '').trim()""",
+                        page=self._order_page,
+                    )
             except Exception as exc:
                 if attempt == 0 and self._is_pointer_intercept_error(exc):
                     (logger.warning if self._debug else logger.debug)(
@@ -969,21 +1107,13 @@ class PddShopScraper:
                         self._shop.shop_name,
                         order_id,
                     )
-                    await self._captcha.handle_if_present(
-                        self._client,
-                        self._space_name,
-                        self._order_page,
-                        f"{self._shop.shop_id}_order_fill_{order_id}",
-                        shop_name=self._shop.shop_name,
+                    await self._check_captcha_on_page(
+                        self._order_page, f"{self._shop.shop_id}_order_fill_{order_id}"
                     )
-                    await self._dismiss_non_captcha_overlays()
+                    async with self._page_lock:
+                        await self._dismiss_non_captcha_overlays()
                     continue
                 raise
-            actual = await self._client.evaluate(
-                self._space_name,
-                """(document.querySelector('input[placeholder="请输入完整订单编号"]')?.value || '').trim()""",
-                page=self._order_page,
-            )
             if str(actual) == order_id:
                 return
             if attempt == 0:
@@ -1109,12 +1239,14 @@ class PddShopScraper:
     async def _click_query_button(self, order_id: str) -> None:
         """点击订单列表页「查询」按钮；遇到消息浮层遮挡时自动清理并重试，必要时回退 DOM click。"""
         query_selector = 'css=button:has-text("查询") >> nth=0'
+        self.raise_if_captcha_failed()
         try:
-            await self._client.click(
-                self._space_name,
-                query_selector,
-                page=self._order_page,
-            )
+            async with self._page_lock:
+                await self._client.click(
+                    self._space_name,
+                    query_selector,
+                    page=self._order_page,
+                )
             return
         except Exception as exc:
             if not self._is_pointer_intercept_error(exc):
@@ -1127,21 +1259,19 @@ class PddShopScraper:
             )
 
         # 先确认不是新弹出的验证码弹窗
-        await self._captcha.handle_if_present(
-            self._client,
-            self._space_name,
-            self._order_page,
-            f"{self._shop.shop_id}_order_click_{order_id}",
-            shop_name=self._shop.shop_name,
+        await self._check_captcha_on_page(
+            self._order_page, f"{self._shop.shop_id}_order_click_{order_id}"
         )
-        await self._dismiss_non_captcha_overlays()
+        async with self._page_lock:
+            await self._dismiss_non_captcha_overlays()
 
         try:
-            await self._client.click(
-                self._space_name,
-                query_selector,
-                page=self._order_page,
-            )
+            async with self._page_lock:
+                await self._client.click(
+                    self._space_name,
+                    query_selector,
+                    page=self._order_page,
+                )
             return
         except Exception as exc:
             if not self._is_pointer_intercept_error(exc):
@@ -1154,29 +1284,26 @@ class PddShopScraper:
             )
 
         # 最终兜底：仅在确认无验证码时直接触发可见「查询」按钮的 DOM click
-        await self._captcha.handle_if_present(
-            self._client,
-            self._space_name,
-            self._order_page,
-            f"{self._shop.shop_id}_order_domclick_{order_id}",
-            shop_name=self._shop.shop_name,
+        await self._check_captcha_on_page(
+            self._order_page, f"{self._shop.shop_id}_order_domclick_{order_id}"
         )
-        clicked = await self._client.evaluate(
-            self._space_name,
-            r"""(() => {
-                const btn = [...document.querySelectorAll('button')].find(el => {
-                    const t = (el.innerText || '').trim();
-                    if (t !== '查询' && !t.includes('查询')) return false;
-                    const r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0 && !el.disabled;
-                });
-                if (!btn) return false;
-                btn.scrollIntoView({ block: 'center', inline: 'center' });
-                btn.click();
-                return true;
-            })()""",
-            page=self._order_page,
-        )
+        async with self._page_lock:
+            clicked = await self._client.evaluate(
+                self._space_name,
+                r"""(() => {
+                    const btn = [...document.querySelectorAll('button')].find(el => {
+                        const t = (el.innerText || '').trim();
+                        if (t !== '查询' && !t.includes('查询')) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0 && !el.disabled;
+                    });
+                    if (!btn) return false;
+                    btn.scrollIntoView({ block: 'center', inline: 'center' });
+                    btn.click();
+                    return true;
+                })()""",
+                page=self._order_page,
+            )
         if not clicked:
             raise PageElementCheckError(f"无法定位可点击的「查询」按钮: order_id={order_id}")
 
@@ -1184,52 +1311,50 @@ class PddShopScraper:
         self, order_id: str, sku_rect: dict[str, Any] | None
     ) -> str:
         """严格悬停「规格编码」节点并读取悬浮框；先尝试原生 page.hover()，再尝试 CDP 坐标悬停。"""
-        try:
-            await self._client.hover(
-                self._space_name,
-                'css=table span:has-text("规格编码") >> nth=0',
-                page=self._order_page,
-            )
-            tooltip_text = await self._wait_hover_tooltip(self._order_page, timeout=2.5)
-            if tooltip_text:
+        async with self._page_lock:
+            try:
+                await self._client.hover(
+                    self._space_name,
+                    'css=table span:has-text("规格编码") >> nth=0',
+                    page=self._order_page,
+                )
+                tooltip_text = await self._wait_hover_tooltip(self._order_page, timeout=2.5)
+                if tooltip_text:
+                    await self._move_mouse_cdp(self._order_page, 5.0, 5.0)
+                    return tooltip_text
+            except Exception as exc:
+                logger.debug("[{}] page.hover 兜底异常 ({}): {}", self._shop.shop_name, order_id, exc)
+
+            if sku_rect and sku_rect.get("width", 0) > 0:
+                cx = float(sku_rect["x"]) + float(sku_rect["width"]) / 2.0
+                cy = float(sku_rect["y"]) + float(sku_rect["height"]) / 2.0
+                await self._move_mouse_cdp(self._order_page, cx, cy)
+                tooltip_text = await self._wait_hover_tooltip(self._order_page, timeout=2.5)
                 await self._move_mouse_cdp(self._order_page, 5.0, 5.0)
                 return tooltip_text
-        except Exception as exc:
-            logger.debug("[{}] page.hover 兜底异常 ({}): {}", self._shop.shop_name, order_id, exc)
-
-        if sku_rect and sku_rect.get("width", 0) > 0:
-            cx = float(sku_rect["x"]) + float(sku_rect["width"]) / 2.0
-            cy = float(sku_rect["y"]) + float(sku_rect["height"]) / 2.0
-            await self._move_mouse_cdp(self._order_page, cx, cy)
-            tooltip_text = await self._wait_hover_tooltip(self._order_page, timeout=2.5)
-            await self._move_mouse_cdp(self._order_page, 5.0, 5.0)
-            return tooltip_text
 
         return ""
 
     async def _wait_order_list_ready(self, order_id: str, timeout: float = 12.0) -> str:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            await self._captcha.handle_if_present(
-                self._client,
-                self._space_name,
-                self._order_page,
-                f"{self._shop.shop_id}_order_{order_id}",
-                shop_name=self._shop.shop_name,
+            await self._check_captcha_on_page(
+                self._order_page, f"{self._shop.shop_id}_order_{order_id}"
             )
-            state = await self._client.evaluate(
-                self._space_name,
-                f"""(() => {{
-                    const body = document.body.innerText || '';
-                    const tablesText = [...document.querySelectorAll('table')]
-                        .map(t => t.innerText || '')
-                        .join('\\n');
-                    const empty = body.includes('共查询到 0 个订单') || body.includes('共查询到0个订单') || tablesText.includes('暂无数据');
-                    const matched = tablesText.includes({order_id!r});
-                    return {{ empty, matched }};
-                }})()""",
-                page=self._order_page,
-            )
+            async with self._page_lock:
+                state = await self._client.evaluate(
+                    self._space_name,
+                    f"""(() => {{
+                        const body = document.body.innerText || '';
+                        const tablesText = [...document.querySelectorAll('table')]
+                            .map(t => t.innerText || '')
+                            .join('\\n');
+                        const empty = body.includes('共查询到 0 个订单') || body.includes('共查询到0个订单') || tablesText.includes('暂无数据');
+                        const matched = tablesText.includes({order_id!r});
+                        return {{ empty, matched }};
+                    }})()""",
+                    page=self._order_page,
+                )
             if state.get("matched"):
                 return "ready"
             if state.get("empty"):

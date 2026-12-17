@@ -217,9 +217,9 @@ async def _run_single_shop(
                     except CaptchaFailedError as exc:
                         stats.failed += len(rows) - idx + 1
                         stats.aborted_reason = str(exc)
-                        logger.error("[{}] 滑块验证连续失败，熔断本店铺任务: {}", shop.shop_name, exc)
+                        logger.error("[{}] 验证码连续失败，熔断本店铺任务: {}", shop.shop_name, exc)
                         await notifier.send_alert(
-                            title=f"滑块验证失败 - {shop.shop_name}",
+                            title=f"验证码失败 - {shop.shop_name}",
                             detail=(
                                 f"- 店铺ID：`{shop.shop_id}`\n"
                                 f"- 触发单号：`{row.aftersale_id}` / `{row.order_id}`\n"
@@ -275,7 +275,7 @@ async def _run_single_shop(
                             )
                             break
 
-                    if not debug and idx % PRODUCTION_LOG_EVERY == 0:
+                    if not debug and idx % PRODUCTION_LOG_EVERY == 0 and idx < len(rows):
                         logger.info(
                             "[{}] 抓取进度 ({}/{}) 成功={} 失败={} 耗时={:.1f}s",
                             shop.shop_name,
@@ -309,6 +309,17 @@ async def _run_single_shop(
                             await asyncio.sleep(delay)
 
                     idx += 1
+
+                if stats.aborted_reason is None:
+                    logger.info(
+                        "[{}] 抓取完成 ({}/{}) 成功={} 失败={} 耗时={:.1f}s",
+                        shop.shop_name,
+                        stats.succeeded + stats.failed,
+                        len(rows),
+                        stats.succeeded,
+                        stats.failed,
+                        time.perf_counter() - t0,
+                    )
             except ShopLoginExpiredError as exc:
                 stats.failed = len(rows)
                 stats.aborted_reason = str(exc)
@@ -317,6 +328,15 @@ async def _run_single_shop(
                     title=f"店铺登录态失效 - {shop.shop_name}",
                     detail=f"- 店铺ID：`{shop.shop_id}`\n- Profile：`{shop.profile_id}`\n- 详情：{exc}",
                     dedup_key=f"login_expired:{shop.shop_id}",
+                )
+            except CaptchaFailedError as exc:
+                stats.failed = len(rows)
+                stats.aborted_reason = str(exc)
+                logger.error("[{}] 初始化阶段验证码连续失败，熔断本店铺任务: {}", shop.shop_name, exc)
+                await notifier.send_alert(
+                    title=f"验证码失败 - {shop.shop_name}",
+                    detail=f"- 店铺ID：`{shop.shop_id}`\n- Profile：`{shop.profile_id}`\n- 详情：{exc}",
+                    dedup_key=f"captcha_failed:{shop.shop_id}",
                 )
             except Exception as exc:
                 stats.failed = max(stats.failed, len(rows) - stats.succeeded)

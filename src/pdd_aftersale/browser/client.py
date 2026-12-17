@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import subprocess
 import sys
 import uuid
@@ -16,6 +17,7 @@ from loguru import logger
 from pdd_aftersale.config import Settings
 
 READY_PREFIX = "EGO_BRIDGE_READY "
+_BENIGN_STDERR_RE = re.compile(r'^\[\d+\s+"[^"]+"\s+closed\]$')
 
 
 class EgoBridgeError(RuntimeError):
@@ -148,13 +150,22 @@ class EgoBridgeClient:
         except asyncio.CancelledError:
             pass
 
+    @staticmethod
+    def _is_benign_stderr(line: str) -> bool:
+        """识别 ego-browser 正常关闭 TaskSpace 时输出到 stderr 的状态行，避免误报 WARNING。"""
+        return bool(_BENIGN_STDERR_RE.match(line))
+
     async def _drain_stderr(self) -> None:
         if self._proc is None or self._proc.stderr is None:
             return
         try:
             while raw_line := await self._proc.stderr.readline():
                 line = raw_line.decode("utf-8", errors="replace").strip()
-                if line:
+                if not line:
+                    continue
+                if self._is_benign_stderr(line):
+                    logger.debug("[ego-bridge stderr] {}", line)
+                else:
                     logger.warning("[ego-bridge stderr] {}", line)
         except asyncio.CancelledError:
             pass

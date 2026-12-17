@@ -177,8 +177,8 @@ async def test_click_flow_success(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
 
     monkeypatch.setattr(captcha_mod.asyncio, "sleep", fake_sleep)
 
-    # 首次检测（滑块未命中后进入点选）-> 点击后复检弹窗消失
-    client = _FakeClient([_click_info()])
+    # 首次检测 -> VLM 推理后点击前刷新实时坐标 -> 点击后复检弹窗消失
+    client = _FakeClient([_click_info(), _click_info(), {"present": False}])
     solver = _StubClickSolver(ClickPoint(x_ratio=0.37, y_ratio=0.83, reason="最小绿色球体"))
     handler = CaptchaHandler(
         solver=object(),  # type: ignore[arg-type]
@@ -210,9 +210,18 @@ async def test_click_flow_retries_with_refresh(monkeypatch: pytest.MonkeyPatch, 
 
     monkeypatch.setattr(captcha_mod.asyncio, "sleep", fake_sleep)
 
-    # 点选检测共 4 次：进入 _solve_click + 点击后复检(仍在) + 刷新后(仍在，但进入下一轮)
-    # 第二轮点击后复检消失 => 通过
-    client = _FakeClient([_click_info(), _click_info("请点击最大的红色圆锥"), _click_info(), {"present": False}])
+    # 第 1 轮：首次检测 + 点击前实时坐标 + 点击后复检(仍在) + 刷新后出现新题
+    # 第 2 轮：点击前实时坐标 + 点击后复检消失 => 通过
+    client = _FakeClient(
+        [
+            _click_info(),
+            _click_info(),
+            _click_info(),
+            _click_info("请点击最大的红色圆锥"),
+            _click_info("请点击最大的红色圆锥"),
+            {"present": False},
+        ]
+    )
     solver = _StubClickSolver(ClickPoint(x_ratio=0.5, y_ratio=0.5, reason="ok"))
     handler = CaptchaHandler(
         solver=object(),  # type: ignore[arg-type]
@@ -265,7 +274,7 @@ async def test_click_not_hijacked_when_slider_box_matches(
     monkeypatch.setattr(captcha_mod.asyncio, "sleep", fake_sleep)
 
     client = _FakeClient(
-        click_detections=[_click_info(), {"present": False}],
+        click_detections=[_click_info(), _click_info(), {"present": False}],
         slider_detections=[{"present": False}],
     )
     solver = _StubClickSolver(ClickPoint(x_ratio=0.4, y_ratio=0.6, reason="ok"))
@@ -278,12 +287,12 @@ async def test_click_not_hijacked_when_slider_box_matches(
 
     ok = await handler.handle_if_present(client, "space", "p1", "test")  # type: ignore[arg-type]
     assert ok is True
-    assert client.eval_order == ["click", "click", "slider"]
+    assert client.eval_order == ["click", "click", "click", "slider"]
     assert solver.calls == ["请点击最小绿色球体"]
 
     # 若首次点选未出现、滑块返回残缺元素（bg=None）但随后页面渲染出点选，应转交点选而非报 unrecognized
     client_handoff = _FakeClient(
-        click_detections=[{"present": False}, _click_info(), {"present": False}],
+        click_detections=[{"present": False}, _click_info(), _click_info(), {"present": False}],
         slider_detections=[
             {"present": True, "kind": "pdd_slider", "bg": None, "sliderImg": None, "handleRect": None},
             {"present": False},
@@ -312,12 +321,14 @@ async def test_click_refresh_slow_reload_does_not_false_pass(
 
     monkeypatch.setattr(captcha_mod.asyncio, "sleep", fake_sleep)
 
-    # 第 1 次进入点选 -> 点完仍存在 -> 点刷新后第 1 次轮询未加载完(False) -> 第 2 次轮询出现新题 -> 第 2 轮点完通过
+    # 第 1 次进入点选 -> 点击前实时坐标 -> 点完仍存在 -> 点刷新后第 1 次轮询未加载完(False) -> 第 2 次轮询出现新题 -> 点击前实时坐标 -> 第 2 轮点完通过
     client = _FakeClient(
         [
             _click_info("请点击最小绿色球体"),
             _click_info("请点击最小绿色球体"),
+            _click_info("请点击最小绿色球体"),
             {"present": False},
+            _click_info("请点击最大红色球体"),
             _click_info("请点击最大红色球体"),
             {"present": False},
         ]
@@ -550,9 +561,16 @@ async def test_production_captcha_logs_once_per_encounter(
         )
         assert messages == []
 
-        # 2. 点选验证码经过 2 轮尝试+刷新才通过，正式模式依然只输出 1 条日志
+        # 2. 点选验证码经过 2 轮尝试+刷新才通过，正式模式在检测到时立即且仅输出 1 条日志
         client_retry = _FakeClient(
-            [_click_info(), _click_info("请点击最大的红色圆锥"), _click_info(), {"present": False}]
+            [
+                _click_info(),
+                _click_info(),
+                _click_info(),
+                _click_info("请点击最大的红色圆锥"),
+                _click_info("请点击最大的红色圆锥"),
+                {"present": False},
+            ]
         )
         assert (
             await handler.handle_if_present(
@@ -563,9 +581,9 @@ async def test_production_captcha_logs_once_per_encounter(
         assert len(messages) == 1
         assert "[官方店]" in messages[0]
         assert "点选验证码" in messages[0]
-        assert "已自动通过" in messages[0]
+        assert "开始自动处理" in messages[0]
 
-        # 3. 验证码连续失败也仅输出 1 条日志
+        # 3. 验证码连续失败也仅在检测到时输出 1 条日志（熔断错误由 runner 记录）
         messages.clear()
         client_fail = _FakeClient([_click_info() for _ in range(10)])
         handler_fail = CaptchaHandler(
@@ -581,7 +599,293 @@ async def test_production_captcha_logs_once_per_encounter(
             )
         assert len(messages) == 1
         assert "[官方店]" in messages[0]
-        assert "自动过检失败" in messages[0]
+        assert "点选验证码" in messages[0]
     finally:
         logger.remove(sink_id)
+
+
+async def test_click_live_bbox_refresh_handles_window_resize(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """VLM 推理期间若窗口被还原/最大化，点击前重新读取实时坐标框，不按旧坐标点偏。"""
+    import pdd_aftersale.scraper.captcha as captcha_mod
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(captcha_mod.asyncio, "sleep", fake_sleep)
+
+    minimized_info = _click_info("请点击与小尺寸多面体颜色相同的几何体")
+    maximized_info = _click_info("请点击与小尺寸多面体颜色相同的几何体")
+    maximized_info["image"]["x"] = 820.0
+    maximized_info["image"]["y"] = 490.0
+
+    client = _FakeClient([minimized_info, maximized_info, {"present": False}])
+    solver = _StubClickSolver(ClickPoint(x_ratio=0.5, y_ratio=0.5, reason="ok"))
+    handler = CaptchaHandler(
+        solver=object(),  # type: ignore[arg-type]
+        click_solver=solver,  # type: ignore[arg-type]
+        max_attempts=2,
+        screenshot_dir=tmp_path,
+    )
+
+    ok = await handler.handle_if_present(client, "space", "p1", "test")  # type: ignore[arg-type]
+    assert ok is True
+    click_x = client.cdp_events[0]["params"]["x"]
+    click_y = client.cdp_events[0]["params"]["y"]
+    assert abs(click_x - (820.0 + 0.5 * 273.0)) <= 1.2
+    assert abs(click_y - (490.0 + 0.5 * 136.0)) <= 1.2
+
+
+async def test_slider_delayed_escalation_to_click_captcha(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """滑块拖动消失后若二级点选验证码延迟出现（第 2 次轮询才渲染），应自动转交点选求解而不误判通过。"""
+    import pdd_aftersale.scraper.captcha as captcha_mod
+    from pdd_aftersale.browser.slider import TrackPoint
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(captcha_mod.asyncio, "sleep", fake_sleep)
+
+    slider_present = {
+        "present": True,
+        "kind": "pdd_slider",
+        "bg": {"src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==", "x": 100.0, "y": 200.0, "width": 300.0, "height": 150.0},
+        "sliderImg": {"src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==", "x": 100.0, "y": 230.0, "width": 50.0, "height": 50.0},
+        "handleRect": {"x": 100.0, "y": 360.0, "width": 40.0, "height": 40.0},
+        "refreshRect": None,
+        "boxText": "向右滑动完成拼图",
+    }
+
+    class _SliderAndClickClient(_FakeClient):
+        def __init__(self, click_detections: list[dict[str, Any]], slider_detections: list[dict[str, Any]]) -> None:
+            super().__init__(click_detections, slider_detections)
+            self.drag_calls = 0
+
+        async def drag_slider(self, **kwargs: Any) -> dict[str, Any]:
+            self.drag_calls += 1
+            return {"ok": True}
+
+    class _StubSliderSolver:
+        def match_offset(self, **kwargs: Any) -> float:
+            return 120.0
+
+        def build_human_track(self, start_x: float, start_y: float, distance_x: float) -> list[TrackPoint]:
+            return [TrackPoint(x=start_x + distance_x, y=start_y, delay_ms=10)]
+
+    # click 检测序列：
+    # 1. 初始检测 -> False (进入滑块)
+    # 2. 拖动后立即检测 -> False
+    # 3. 延迟轮询第 1 次 -> False
+    # 4. 延迟轮询第 2 次 -> 出现点选验证码！
+    # 5. VLM 后点击前实时坐标 -> 仍在
+    # 6. 点击后复检 -> False (通过)
+    delayed_click = _click_info("请点击与小尺寸多面体颜色相同的几何体")
+    client = _SliderAndClickClient(
+        click_detections=[
+            {"present": False},
+            {"present": False},
+            {"present": False},
+            delayed_click,
+            delayed_click,
+            {"present": False},
+        ],
+        slider_detections=[
+            slider_present,
+            {"present": False},
+            {"present": False},
+            {"present": False},
+        ],
+    )
+    click_solver = _StubClickSolver(ClickPoint(x_ratio=0.5, y_ratio=0.5, reason="ok"))
+    handler = CaptchaHandler(
+        solver=_StubSliderSolver(),  # type: ignore[arg-type]
+        click_solver=click_solver,  # type: ignore[arg-type]
+        max_attempts=3,
+        screenshot_dir=tmp_path,
+        debug=False,
+    )
+
+    ok = await handler.handle_if_present(
+        client, "space", "p1", "663599807_as_captcha_1", shop_name="官方店"  # type: ignore[arg-type]
+    )
+    assert ok is True
+    assert client.drag_calls == 1
+    assert click_solver.calls == ["请点击与小尺寸多面体颜色相同的几何体"]
+    assert len(client.cdp_events) == 3
+
+
+async def test_watchdog_detects_late_captcha_and_mutex_prevents_collision() -> None:
+    """后台异步守卫持续巡检并自动解延迟弹出的验证码，同时互斥锁保证主流程点击不会与解验证码冲突。"""
+    import asyncio
+
+    from pdd_aftersale.config import ShopConfig
+    from pdd_aftersale.scraper.pdd_pages import PddShopScraper
+
+    timeline: list[str] = []
+    captcha_started = asyncio.Event()
+    allow_captcha_finish = asyncio.Event()
+
+    class _WatchdogBridge:
+        async def ensure_space(self, *args, **kwargs):
+            return {"spaceId": "s1"}
+
+        async def deny_permissions(self, *args, **kwargs):
+            return []
+
+        async def call(self, method: str, params=None):
+            if method == "tabs":
+                return [{"label": "p1"}]
+            return {"ok": True}
+
+        async def goto(self, *args, **kwargs):
+            return {"ok": True}
+
+        async def url(self, *args, **kwargs):
+            return "https://mms.pinduoduo.com/orders/list?tab=0"
+
+        async def evaluate(self, space: str, expression: str, arg=None, page: str = "p1"):
+            if "new_message_notice" in expression:
+                return {"clearedCount": 0, "cleared": []}
+            return True
+
+        async def click(self, *args, **kwargs):
+            timeline.append("main_click_start")
+            await asyncio.sleep(0.01)
+            timeline.append("main_click_end")
+            return {"ok": True}
+
+        async def minimize_window(self, *args, **kwargs):
+            return {"minimized": True}
+
+        async def finish_space(self, *args, **kwargs):
+            return {"finished": True}
+
+    class _LateCaptchaHandler:
+        def __init__(self) -> None:
+            self.trigger_now = False
+            self.solved_count = 0
+
+        async def quick_has_captcha(self, client, space_name: str, page_label: str) -> bool:
+            return self.trigger_now
+
+        async def handle_if_present(
+            self, client, space_name: str, page_label: str, context_tag: str = "", *, shop_name: str = ""
+        ) -> bool:
+            if not self.trigger_now:
+                return False
+            self.trigger_now = False
+            timeline.append("captcha_start")
+            captcha_started.set()
+            await allow_captcha_finish.wait()
+            timeline.append("captcha_end")
+            self.solved_count += 1
+            return True
+
+    shop = ShopConfig(shop_id="663599807", shop_name="官方店", profile_id="Profile 2")
+    captcha = _LateCaptchaHandler()
+    scraper = PddShopScraper(
+        client=_WatchdogBridge(),  # type: ignore[arg-type]
+        shop=shop,
+        captcha_handler=captcha,  # type: ignore[arg-type]
+        debug=True,
+        watchdog_interval=0.02,
+        enable_watchdog=True,
+    )
+    await scraper.open()
+    try:
+        # 模拟闲置期间突然延迟弹出验证码
+        captcha.trigger_now = True
+        await asyncio.wait_for(captcha_started.wait(), timeout=2.0)
+
+        # 验证码正在求解期间，主流程发起点击：必须等待守卫释放互斥锁，不能与解验证码重叠
+        click_task = asyncio.create_task(scraper._click_query_button("261216-0001"))
+        await asyncio.sleep(0.05)
+        assert "main_click_start" not in timeline
+
+        allow_captcha_finish.set()
+        await asyncio.wait_for(click_task, timeout=2.0)
+
+        assert captcha.solved_count == 1
+        assert timeline == ["captcha_start", "captcha_end", "main_click_start", "main_click_end"]
+    finally:
+        await scraper.close()
+        assert scraper._watchdog_task is None
+
+
+async def test_watchdog_captcha_failure_propagates_to_main_flow() -> None:
+    """后台守卫遇到不可恢复的 CaptchaFailedError 时，主流程下一次检查点立即感知并抛出熔断。"""
+    import asyncio
+    from datetime import date
+
+    from pdd_aftersale.config import ShopConfig
+    from pdd_aftersale.db.repository import AftersaleTaskRow
+    from pdd_aftersale.scraper.pdd_pages import PddShopScraper
+
+    failed_once = asyncio.Event()
+
+    class _MinimalBridge:
+        async def ensure_space(self, *args, **kwargs):
+            return {"spaceId": "s1"}
+
+        async def deny_permissions(self, *args, **kwargs):
+            return []
+
+        async def call(self, method: str, params=None):
+            return [{"label": "p1"}] if method == "tabs" else {"ok": True}
+
+        async def goto(self, *args, **kwargs):
+            return {"ok": True}
+
+        async def url(self, *args, **kwargs):
+            return "https://mms.pinduoduo.com/orders/list?tab=0"
+
+        async def evaluate(self, *args, **kwargs):
+            return True
+
+        async def minimize_window(self, *args, **kwargs):
+            return {"minimized": True}
+
+        async def finish_space(self, *args, **kwargs):
+            return {"finished": True}
+
+    class _FailingWatchdogCaptcha:
+        def __init__(self) -> None:
+            self.arm_failure = False
+
+        async def quick_has_captcha(self, *args, **kwargs) -> bool:
+            return self.arm_failure
+
+        async def handle_if_present(self, *args, **kwargs) -> bool:
+            if not self.arm_failure:
+                return False
+            self.arm_failure = False
+            failed_once.set()
+            raise CaptchaFailedError("后台守卫点选连续失败")
+
+    shop = ShopConfig(shop_id="663599807", shop_name="官方店", profile_id="Profile 2")
+    captcha = _FailingWatchdogCaptcha()
+    scraper = PddShopScraper(
+        client=_MinimalBridge(),  # type: ignore[arg-type]
+        shop=shop,
+        captcha_handler=captcha,  # type: ignore[arg-type]
+        debug=True,
+        watchdog_interval=0.02,
+        enable_watchdog=True,
+    )
+    await scraper.open()
+    try:
+        captcha.arm_failure = True
+        await asyncio.wait_for(failed_once.wait(), timeout=2.0)
+        await asyncio.sleep(0.03)
+
+        row = AftersaleTaskRow(1, date(2026, 12, 16), "663599807", "官方店", "as1", "ord1")
+        with pytest.raises(CaptchaFailedError, match="后台守卫点选连续失败"):
+            await scraper.scrape_row(row)
+    finally:
+        await scraper.close()
+
+
 

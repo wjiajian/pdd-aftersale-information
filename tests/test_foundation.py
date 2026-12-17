@@ -807,9 +807,32 @@ async def test_production_mode_logs_every_100_rows_per_shop(
         logger.remove(sink_id)
 
     assert stats.succeeded == 250
-    assert len(info_messages) == 2
-    assert "(100/250)" in info_messages[0]
-    assert "(200/250)" in info_messages[1]
+    assert len(info_messages) == 3
+    assert "抓取进度 (100/250)" in info_messages[0]
+    assert "抓取进度 (200/250)" in info_messages[1]
+    assert "抓取完成 (250/250)" in info_messages[2]
+
+    # 刚好 100 条时不重复输出进度与完成，仅输出 1 条完成日志
+    exact_100_messages: list[str] = []
+    sink_id_100 = logger.add(lambda msg: exact_100_messages.append(msg.record["message"]), level="INFO")
+    try:
+        stats_100 = await runner._run_single_shop(
+            shop=shop,
+            rows=rows_250[:100],
+            repo=_DummyRepo(),  # type: ignore[arg-type]
+            notifier=FeishuNotifier(settings, force_disable=True),
+            captcha_handler=None,  # type: ignore[arg-type]
+            settings=settings,
+            dry_run=False,
+            debug=False,
+            sem=asyncio.Semaphore(1),
+            init_lock=asyncio.Lock(),
+        )
+    finally:
+        logger.remove(sink_id_100)
+    assert stats_100.succeeded == 100
+    assert len(exact_100_messages) == 1
+    assert "抓取完成 (100/100)" in exact_100_messages[0]
 
     # debug 模式保持逐条输出
     debug_messages: list[str] = []
@@ -832,6 +855,15 @@ async def test_production_mode_logs_every_100_rows_per_shop(
 
     completed_lines = [m for m in debug_messages if "完成 aftersale=" in m]
     assert len(completed_lines) == 3
+
+
+def test_ego_bridge_benign_stderr_classification() -> None:
+    from pdd_aftersale.browser.client import EgoBridgeClient
+
+    assert EgoBridgeClient._is_benign_stderr('[3 "pdd-aftersale-799193231" closed]') is True
+    assert EgoBridgeClient._is_benign_stderr('[12 "pdd-aftersale-663599807" closed]') is True
+    assert EgoBridgeClient._is_benign_stderr("Error: browser process crashed") is False
+    assert EgoBridgeClient._is_benign_stderr("WARNING: unexpected disconnect") is False
 
 
 def test_settings_schedule_time_default_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
