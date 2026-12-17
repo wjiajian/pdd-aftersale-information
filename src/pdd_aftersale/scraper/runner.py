@@ -408,7 +408,7 @@ async def run_daily_batch(
             ]
         else:
             solver = SliderSolver()
-            captcha_handler = CaptchaHandler(solver=solver)
+            captcha_handler = CaptchaHandler(solver=solver, settings=settings)
             sem = asyncio.Semaphore(settings.max_concurrency)
             init_lock = asyncio.Lock()
 

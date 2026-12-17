@@ -81,6 +81,16 @@ class Settings(BaseSettings):
     )
     max_consecutive_failures: int = Field(default=5, ge=1, alias="MAX_CONSECUTIVE_FAILURES")
 
+    # 多模态大模型（点选类验证码求解，走 OpenAI 兼容 /chat/completions HTTP 接口）
+    # 默认指向通义千问 DashScope 兼容模式；切 DeepSeek 只需改 VLM_BASE_URL / VLM_MODEL / VLM_API_KEY
+    vlm_base_url: str = Field(
+        default="https://dashscope.aliyuncs.com/compatible-mode/v1", alias="VLM_BASE_URL"
+    )
+    vlm_api_key: str = Field(default="", alias="VLM_API_KEY")
+    vlm_model: str = Field(default="qwen-vl-max", alias="VLM_MODEL")
+    vlm_timeout: float = Field(default=45.0, ge=5.0, alias="VLM_TIMEOUT")
+    vlm_max_retries: int = Field(default=2, ge=1, le=5, alias="VLM_MAX_RETRIES")
+
     # 飞书自定义机器人告警
     feishu_webhook_url: str = Field(default="", alias="FEISHU_WEBHOOK_URL")
     feishu_webhook_secret: str = Field(default="", alias="FEISHU_WEBHOOK_SECRET")
@@ -90,10 +100,17 @@ class Settings(BaseSettings):
     log_dir: Path = Field(default=Path("logs"), alias="LOG_DIR")
     runtime_dir: Path = Field(default=Path("runtime"), alias="RUNTIME_DIR")
 
-    @field_validator("rpa_ssh_key", "rpa_db_user", "rpa_db_password", mode="before")
+    @field_validator(
+        "rpa_ssh_key", "rpa_db_user", "rpa_db_password", "vlm_api_key", "vlm_base_url", "vlm_model", mode="before"
+    )
     @classmethod
     def _strip_str(cls, value: Any) -> str:
         return str(value).strip() if value is not None else ""
+
+    @property
+    def vlm_enabled(self) -> bool:
+        """是否已配置多模态大模型（缺少 API Key 时自动降级为仅滑块识别）。"""
+        return bool(self.vlm_api_key and self.vlm_base_url and self.vlm_model)
 
     def parse_rate_limit_backoff_schedule(self) -> list[float]:
         """解析静默频控指数退避秒数列表（如 '120,300,600'）。"""

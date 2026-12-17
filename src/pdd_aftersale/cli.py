@@ -15,7 +15,7 @@ from typing import Any, Sequence
 from filelock import FileLock, Timeout
 from loguru import logger
 
-from pdd_aftersale.browser import EgoBridgeClient, SliderSolver
+from pdd_aftersale.browser import EgoBridgeClient, SliderSolver, VisionClickSolver
 from pdd_aftersale.config import Settings, ShopConfig, load_shops_config
 from pdd_aftersale.db import run_db_self_check
 from pdd_aftersale.notify import FeishuNotifier
@@ -211,6 +211,50 @@ def _cmd_env_check() -> int:
     return 0
 
 
+async def _cmd_vision_check(
+    settings: Settings, image_path: str, instruction: str, crop: str | None = None
+) -> int:
+    solver = VisionClickSolver(settings)
+    path = Path(image_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"未找到待识别图片: {path}")
+    if not solver.is_configured:
+        raise RuntimeError(
+            "多模态大模型未配置，请检查 .env 中的 VLM_API_KEY / VLM_BASE_URL / VLM_MODEL"
+        )
+    mime = "image/jpeg" if path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+    image_bytes = path.read_bytes()
+    if crop:
+        # 支持 --crop x,y,w,h 裁切出验证码题面区域，避免整页截图拉低定位精度
+        import io
+
+        from PIL import Image
+
+        x, y, w, h = (int(float(v)) for v in crop.split(","))
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            buf = io.BytesIO()
+            img.crop((x, y, x + w, y + h)).save(buf, format="PNG")
+            image_bytes = buf.getvalue()
+        mime = "image/png"
+    started = time.perf_counter()
+    point = await solver.solve(image_bytes, instruction, mime=mime)
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "image": str(path),
+                "instruction": instruction,
+                "model": solver.model,
+                "point_ratio": point.to_dict(),
+                "elapsed_sec": round(time.perf_counter() - started, 2),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
 async def _cmd_run(
     settings: Settings,
     dt_str: str | None = None,
@@ -255,6 +299,22 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("env-check", help="验证 Python 3.11、ddddocr 及核心依赖初始化")
     sub.add_parser("db-check", help="执行 SSH 隧道与 PostgreSQL 只读身份自检")
     sub.add_parser("feishu-check", help="发送一条飞书测试卡片验证 Webhook 与加签配置")
+
+    vision_parser = sub.add_parser(
+        "vision-check",
+        help="用多模态大模型识别单张点选类验证码截图，验证 VLM 连通性与坐标定位精度",
+    )
+    vision_parser.add_argument("--image", required=True, help="验证码截图路径（题面图片或整页截图）")
+    vision_parser.add_argument(
+        "--instruction",
+        required=True,
+        help="验证码题面文字，如：请点击最小绿色球体",
+    )
+    vision_parser.add_argument(
+        "--crop",
+        default=None,
+        help="可选：裁切验证码题面区域 x,y,w,h（像素），避免整页截图拉低定位精度",
+    )
 
     ego_parser = sub.add_parser("ego-check", help="验证 ego-browser 常驻 Bridge 与本机 Profiles")
     ego_parser.add_argument(
@@ -327,6 +387,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return asyncio.run(_cmd_db_check(settings))
     if args.command == "feishu-check":
         return asyncio.run(_cmd_feishu_check(settings))
+    if args.command == "vision-check":
+        return asyncio.run(
+            _cmd_vision_check(settings, args.image, args.instruction, crop=args.crop)
+        )
     if args.command == "ego-check":
         return asyncio.run(_cmd_ego_check(settings, test_space=args.test_space))
     if args.command == "ego-parallel-check":
