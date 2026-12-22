@@ -19,7 +19,7 @@ from pdd_aftersale.browser import EgoBridgeClient, SliderSolver, VisionClickSolv
 from pdd_aftersale.config import Settings, ShopConfig, load_shops_config
 from pdd_aftersale.db import run_db_self_check
 from pdd_aftersale.notify import FeishuNotifier
-from pdd_aftersale.scraper import run_daily_batch
+from pdd_aftersale.scraper import CaptchaHandler, PddLoginManager, run_daily_batch
 
 
 def _setup_logging(settings: Settings, debug: bool = False) -> None:
@@ -281,6 +281,103 @@ async def _cmd_vision_check(
     return 0
 
 
+async def _cmd_login(
+    settings: Settings,
+    shop_ids: list[str] | None = None,
+    force: bool = False,
+    debug: bool = False,
+) -> int:
+    shops = load_shops_config(settings.shops_config_path)
+    if shop_ids:
+        filter_set = set(shop_ids)
+        shops = [s for s in shops if s.shop_id in filter_set]
+    if not shops:
+        raise RuntimeError(f"未匹配到任何已启用的店铺配置 ({settings.shops_config_path})")
+
+    started_at = time.perf_counter()
+    solver = SliderSolver()
+    captcha_handler = CaptchaHandler(solver=solver, settings=settings, debug=debug)
+    login_manager = PddLoginManager(captcha_handler=captcha_handler, debug=debug)
+    sem = asyncio.Semaphore(settings.max_concurrency)
+    init_lock = asyncio.Lock()
+
+    async def _login_one(shop: ShopConfig) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        space_name = f"{shop.space_name}-login"
+        async with sem:
+            async with EgoBridgeClient(settings, rpc_timeout=90.0) as client:
+                space_opened = False
+                try:
+                    async with init_lock:
+                        await client.ensure_space(
+                            space_name,
+                            profile_id=shop.profile_id,
+                            minimize=(not debug),
+                        )
+                        space_opened = True
+                        await client.deny_permissions(
+                            space_name, origin="https://mms.pinduoduo.com"
+                        )
+                        await asyncio.sleep(0.3)
+
+                    res = await login_manager.ensure_shop_logged_in(
+                        client,
+                        space_name,
+                        shop,
+                        page_label="p1",
+                        force=force,
+                    )
+                    if not debug:
+                        try:
+                            await client.minimize_window(space_name, page="p1")
+                        except Exception:
+                            pass
+                    return {
+                        "shop_id": shop.shop_id,
+                        "shop_name": shop.shop_name,
+                        "profile_id": shop.profile_id,
+                        "ok": True,
+                        "already_logged_in": res.already_logged_in,
+                        "final_url": res.final_url,
+                        "captcha_solved": res.captcha_solved,
+                        "elapsed_sec": round(time.perf_counter() - t0, 2),
+                    }
+                except Exception as exc:
+                    logger.error("[{}] 登录流程失败: {}", shop.shop_name, exc)
+                    return {
+                        "shop_id": shop.shop_id,
+                        "shop_name": shop.shop_name,
+                        "profile_id": shop.profile_id,
+                        "ok": False,
+                        "already_logged_in": False,
+                        "error": str(exc),
+                        "elapsed_sec": round(time.perf_counter() - t0, 2),
+                    }
+                finally:
+                    if space_opened:
+                        try:
+                            await client.finish_space(space_name, keep=[])
+                        except Exception as exc:
+                            logger.warning("[{}] 清理登录 Space 失败: {}", shop.shop_name, exc)
+
+    results = list(await asyncio.gather(*(_login_one(shop) for shop in shops)))
+    success_count = sum(1 for r in results if r.get("ok"))
+    already_count = sum(1 for r in results if r.get("ok") and r.get("already_logged_in"))
+    logged_in_count = success_count - already_count
+    failed_count = len(results) - success_count
+    report = {
+        "total_shops": len(shops),
+        "success_count": success_count,
+        "already_logged_in_count": already_count,
+        "logged_in_count": logged_in_count,
+        "failed_count": failed_count,
+        "total_elapsed_sec": round(time.perf_counter() - started_at, 2),
+        "results": results,
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if failed_count == 0 else 1
+
+
 async def _cmd_run(
     settings: Settings,
     dt_str: str | None = None,
@@ -359,6 +456,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="只读探测目标地址（默认拼多多商家后台首页）",
     )
 
+    login_parser = sub.add_parser(
+        "login",
+        help="使用 config/shops.yaml 中的账号密码登录指定或全部启用店铺（已登录店铺默认跳过）",
+    )
+    login_parser.add_argument(
+        "--shop-id",
+        action="append",
+        dest="shop_ids",
+        help="仅登录指定 shop_id（可重复传入多个），留空处理全部启用店铺",
+    )
+    login_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="直接访问登录页尝试登录，跳过首页登录态预检",
+    )
+    login_parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="调试模式：不最小化浏览器窗口并输出 DEBUG 级日志（也可在 .env 设置 DEBUG=true）",
+    )
+
     run_parser = sub.add_parser("run", help="执行每日定时抓取主流程（默认抓昨天，支持指定日期）")
     run_parser.add_argument(
         "--dt",
@@ -421,6 +539,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return asyncio.run(_cmd_ego_check(settings, test_space=args.test_space))
     if args.command == "ego-parallel-check":
         return asyncio.run(_cmd_ego_parallel_check(settings, target_url=args.url))
+    if args.command == "login":
+        return asyncio.run(
+            _cmd_login(
+                settings,
+                shop_ids=args.shop_ids,
+                force=args.force,
+                debug=debug_flag,
+            )
+        )
     if args.command == "run":
         return asyncio.run(
             _cmd_run(

@@ -15,16 +15,17 @@ from pdd_aftersale.browser import EgoBridgeClient
 from pdd_aftersale.config import ShopConfig
 from pdd_aftersale.db.repository import AftersaleTaskRow, ScrapedAftersaleData
 from pdd_aftersale.scraper.captcha import CaptchaFailedError, CaptchaHandler
+from pdd_aftersale.scraper.login import (
+    PddLoginManager,
+    ShopLoginExpiredError,
+    is_login_url,
+)
 
 AFTERSALE_DETAIL_PATH_TPL = "/aftersales-ssr/detail?id={aftersale_id}&orderSn={order_id}"
 ORDER_LIST_URL = "https://mms.pinduoduo.com/orders/list?tab=0"
 ORDER_SEARCH_INPUT = 'css=input[placeholder="请输入完整订单编号"]'
 
 _NEXT_DATA_RE = re.compile(r'<script\s+id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
-
-
-class ShopLoginExpiredError(RuntimeError):
-    """店铺登录态失效（页面或接口被重定向至登录页）。"""
 
 
 class PageElementCheckError(RuntimeError):
@@ -56,8 +57,7 @@ class OrderProductResult:
 
 
 def _is_login_url(url: str) -> bool:
-    lower = url.lower()
-    return any(kw in lower for kw in ("/login", "passport.", "signin"))
+    return is_login_url(url)
 
 
 def parse_hover_codes(tooltip_text: str) -> tuple[str, str]:
@@ -258,10 +258,18 @@ class PddShopScraper:
         initial_sku_cache: dict[tuple[str, str], tuple[str, str, str]] | None = None,
         watchdog_interval: float = 1.0,
         enable_watchdog: bool = True,
+        login_manager: PddLoginManager | None = None,
+        max_relogin_attempts: int = 2,
     ) -> None:
         self._client = client
         self._shop = shop
         self._captcha = captcha_handler or CaptchaHandler(debug=debug)
+        self._login_manager = login_manager or PddLoginManager(
+            captcha_handler=self._captcha,
+            debug=debug,
+        )
+        self._max_relogin_attempts = max(0, int(max_relogin_attempts))
+        self._relogin_attempts = 0
         self._debug = debug
         self._space_name = shop.space_name
         self._order_page = "p1"
@@ -425,7 +433,7 @@ class PddShopScraper:
             page=self._order_page,
             options={"waitUntil": "domcontentloaded", "timeout": 30000},
         )
-        await self._ensure_logged_in(self._order_page)
+        await self._ensure_logged_in(self._order_page, allow_relogin=True, wait_order_ready=False)
         self._start_watchdog()
         await self._check_captcha_on_page(self._order_page, f"{self._shop.shop_id}_init_order")
         await self._wait_for_order_page_ready(timeout=20.0)
@@ -458,12 +466,79 @@ class PddShopScraper:
         except Exception as exc:
             logger.warning("[{}] 关闭 TaskSpace 失败: {}", self._shop.shop_name, exc)
 
-    async def _ensure_logged_in(self, page_label: str) -> None:
+    async def _relogin_and_restore_order_page(
+        self, reason: str, *, wait_order_ready: bool = False
+    ) -> None:
+        """在配置了店铺账号密码时执行自动重登，并恢复常驻订单查询页。"""
+        if not self._shop.has_login_credentials:
+            raise ShopLoginExpiredError(reason)
+        if self._relogin_attempts >= self._max_relogin_attempts:
+            raise ShopLoginExpiredError(
+                f"{reason}（本轮自动重登已达上限 {self._max_relogin_attempts} 次）"
+            )
+
+        self._relogin_attempts += 1
+        logger.warning(
+            "[{}] 检测到登录态失效，尝试使用 config/shops.yaml 凭据自动登录 ({}/{}): {}",
+            self._shop.shop_name,
+            self._relogin_attempts,
+            self._max_relogin_attempts,
+            reason,
+        )
+        async with self._page_lock:
+            await self._login_manager.login(
+                self._client,
+                self._space_name,
+                self._shop,
+                page_label=self._order_page,
+                force=True,
+            )
+            await self._client.goto(
+                self._space_name,
+                ORDER_LIST_URL,
+                page=self._order_page,
+                options={"waitUntil": "domcontentloaded", "timeout": 30000},
+            )
+            restored_url = await self._client.url(self._space_name, page=self._order_page)
+            if _is_login_url(restored_url):
+                raise ShopLoginExpiredError(
+                    f"店铺 {self._shop.shop_name}({self._shop.shop_id}) 自动登录后访问订单页仍被重定向至登录页: {restored_url}"
+                )
+            if not self._debug:
+                try:
+                    await self._client.minimize_window(self._space_name, page=self._order_page)
+                except Exception:
+                    pass
+
+        if wait_order_ready:
+            await self._wait_for_order_page_ready(timeout=20.0)
+            async with self._page_lock:
+                await self._dismiss_non_captcha_overlays()
+
+    async def _ensure_logged_in(
+        self,
+        page_label: str,
+        *,
+        allow_relogin: bool = False,
+        wait_order_ready: bool = False,
+    ) -> bool:
+        """校验指定页面未跳回登录页；必要且已配置凭据时自动登录并恢复订单页。
+
+        Returns:
+            True 表示触发并完成了自动重登；False 表示原本即处于有效登录态。
+        """
         current_url = await self._client.url(self._space_name, page=page_label)
         if _is_login_url(current_url):
-            raise ShopLoginExpiredError(
+            reason = (
                 f"店铺 {self._shop.shop_name}({self._shop.shop_id}) 登录已失效，当前页: {current_url}"
             )
+            if allow_relogin and self._shop.has_login_credentials:
+                await self._relogin_and_restore_order_page(
+                    reason, wait_order_ready=wait_order_ready
+                )
+                return True
+            raise ShopLoginExpiredError(reason)
+        return False
 
     async def _wait_for_order_page_ready(self, timeout: float = 20.0) -> None:
         """严格校验订单编号输入框与查询按钮均已渲染就绪。"""
@@ -528,7 +603,9 @@ class PddShopScraper:
             raise PageElementCheckError(f"缺少 order_id，无法直取售后详情 SSR (aftersale={aftersale_id})")
 
         dom_fallback_result: AftersaleDetailResult | None = None
-        for attempt in range(2):
+        relogin_tried = False
+        attempt = 0
+        while attempt < 2:
             self.raise_if_captcha_failed()
             # 若后台守卫正在解验证码，等待解完再发起 SSR fetch
             async with self._page_lock:
@@ -545,9 +622,15 @@ class PddShopScraper:
             body = str(resp.get("body") or "")
 
             if status in (401, 403) or _is_login_url(final_url):
-                raise ShopLoginExpiredError(
-                    f"店铺 {self._shop.shop_name}({self._shop.shop_id}) 拉取售后详情登录已失效 (status={status}, url={final_url})"
+                reason = (
+                    f"店铺 {self._shop.shop_name}({self._shop.shop_id}) 拉取售后详情登录已失效 "
+                    f"(status={status}, url={final_url})"
                 )
+                if not relogin_tried and self._shop.has_login_credentials:
+                    relogin_tried = True
+                    await self._relogin_and_restore_order_page(reason, wait_order_ready=True)
+                    continue
+                raise ShopLoginExpiredError(reason)
             if status != 200:
                 raise PageElementCheckError(
                     f"拉取售后详情 SSR 返回异常状态码 status={status} (aftersale={aftersale_id})"
@@ -581,6 +664,7 @@ class PddShopScraper:
                         dom_fallback_result = dom_res
                         if tab_ok:
                             await asyncio.sleep(0.8)
+                            attempt += 1
                             continue
                     # 二次 page_fetch 仍被 SSR 降级，但临时浏览器页已正常渲染并校单通过 -> 复用临时页 DOM 提取结果
                     if dom_fallback_result is not None:
@@ -595,6 +679,7 @@ class PddShopScraper:
                         f"售后详情触发服务端静默频控 (aftersale={aftersale_id})"
                     ) from exc
                 raise
+            attempt += 1
 
         if dom_fallback_result is not None:
             return dom_fallback_result
@@ -855,7 +940,17 @@ class PddShopScraper:
                 page=temp_label,
                 options={"waitUntil": "domcontentloaded", "timeout": 30000},
             )
-            await self._ensure_logged_in(temp_label)
+            relogged = await self._ensure_logged_in(
+                temp_label, allow_relogin=True, wait_order_ready=False
+            )
+            if relogged:
+                await self._client.goto(
+                    self._space_name,
+                    detail_url,
+                    page=temp_label,
+                    options={"waitUntil": "domcontentloaded", "timeout": 30000},
+                )
+                await self._ensure_logged_in(temp_label, allow_relogin=False)
             async with self._page_lock:
                 if temp_label not in self._active_pages:
                     self._active_pages.insert(0, temp_label)
@@ -954,7 +1049,7 @@ class PddShopScraper:
 
         self.order_page_queries += 1
         self.raise_if_captcha_failed()
-        await self._ensure_logged_in(self._order_page)
+        await self._ensure_logged_in(self._order_page, allow_relogin=True, wait_order_ready=True)
         await self._check_captcha_on_page(self._order_page, f"{self._shop.shop_id}_order_{order_id}")
 
         # 先移开鼠标收起可能残留的悬浮框

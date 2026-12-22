@@ -45,10 +45,12 @@
 │   │   └── feishu.py               # 飞书 Webhook 加签卡片告警与去重
 │   └── scraper/
 │       ├── captcha.py              # 页面验证码检测与自动过检闭环（点选 / 滑块）
+│       ├── login.py                # 拼多多商家后台账号密码自动登录与二次验证识别
 │       ├── pdd_pages.py            # 售后详情 SSR/CSR 提取与订单查询页抓取
 │       └── runner.py               # 多店铺并发编排、频控退避、熔断与汇总汇报
 ├── tests/
 │   ├── test_foundation.py          # 核心模块单元测试（滑块/SSH/飞书/解析/入库/日志/退避/配置）
+│   ├── test_login.py               # 拼多多自动登录模块、凭据脱敏与重登集成单元测试
 │   └── test_vision_click.py        # 多模态点选解析、HTTP 重试与验证码日志单元测试
 ├── .env.example                    # 环境变量配置模板
 └── pyproject.toml                  # 项目元数据与依赖声明（Python >=3.11,<3.12）
@@ -108,11 +110,13 @@ Copy-Item .env.example .env
 .\.venv\Scripts\pdd-aftersale.exe ego-check
 ```
 
-再复制 `config/shops.example.yaml` 为 `config/shops.yaml` 并填入各店铺的 `shop_id`、`shop_name`、`profile_id`：
+再复制 `config/shops.example.yaml` 为 `config/shops.yaml` 并填入各店铺的 `shop_id`、`shop_name`、`profile_id`，以及可选的拼多多商家后台登录账号密码（`username` / `password`）：
 
 ```powershell
 Copy-Item config\shops.example.yaml config\shops.yaml
 ```
+
+> 配置 `username` / `password` 后：可通过 `pdd-aftersale login` 一键登录全部或指定店铺；正式抓取（`pdd-aftersale run`）期间若遇到店铺登录态失效，也会自动完成账号密码登录（支持联调滑块/点选验证码；若触发短信/扫码二次验证或密码错误则立即终止并告警）。留空则保持仅依赖 Profile 已有 Cookie。
 
 ---
 
@@ -138,6 +142,9 @@ Copy-Item config\shops.example.yaml config\shops.yaml
 
 # 6. 单图验证多模态大模型点选定位精度（可选 --crop x,y,w,h 裁切题面区域）
 .\.venv\Scripts\pdd-aftersale.exe vision-check --image path\to\captcha.png --instruction "请点击最小绿色球体"
+
+# 7. 使用 config/shops.yaml 中的账号密码登录未登录店铺（支持 --shop-id / --force / --debug）
+.\.venv\Scripts\pdd-aftersale.exe login --debug
 ```
 
 ---

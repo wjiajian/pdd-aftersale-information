@@ -19,7 +19,31 @@ class ShopConfig(BaseModel):
     shop_id: str = Field(..., min_length=1, description="业务店铺唯一标识（与数据库店铺字段对应）")
     shop_name: str = Field(..., min_length=1, description="店铺展示名称")
     profile_id: str = Field(..., min_length=1, description="ego-lite 的 profileId（通过 profiles() 获取）")
+    username: str = Field(
+        default="",
+        description="拼多多商家后台登录账号/手机号（可选，用于登录态失效时自动登录）",
+    )
+    password: str = Field(
+        default="",
+        repr=False,
+        description="拼多多商家后台登录密码（可选，不在 repr 日志中明文回显）",
+    )
     enabled: bool = Field(default=True, description="是否启用该店铺参与每日抓取")
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def _normalize_username(cls, value: Any) -> str:
+        return str(value).strip() if value is not None else ""
+
+    @field_validator("password", mode="before")
+    @classmethod
+    def _normalize_password(cls, value: Any) -> str:
+        return str(value) if value is not None else ""
+
+    @property
+    def has_login_credentials(self) -> bool:
+        """是否已配置完整的商家后台登录账号与密码。"""
+        return bool(self.username and self.password.strip())
 
     @property
     def space_name(self) -> str:
