@@ -1033,20 +1033,47 @@ def test_settings_schedule_time_default_and_validation(monkeypatch: pytest.Monke
 
 
 def test_setup_logging_file_level_respects_debug(tmp_path: Path) -> None:
+    from datetime import date
+
     from loguru import logger
 
-    from pdd_aftersale.cli import _setup_logging
+    from pdd_aftersale.cli import _cleanup_expired_logs, _setup_logging
 
     settings = Settings(_env_file=None, LOG_DIR=tmp_path)
-    _setup_logging(settings, debug=False)
+    today_str = date.today().isoformat()
+
+    log1 = _setup_logging(settings, debug=False)
     logger.debug("hidden_debug_line")
-    logger.info("visible_info_line")
+    logger.info("visible_info_line_run1")
     logger.remove()
 
-    log_files = list(tmp_path.glob("app_*.log"))
-    assert len(log_files) == 1
-    text = log_files[0].read_text(encoding="utf-8")
-    assert "hidden_debug_line" not in text
-    assert "visible_info_line" in text
+    log2 = _setup_logging(settings, debug=True)
+    logger.debug("visible_debug_line_run2")
+    logger.remove()
+
+    assert log1.name == f"app_{today_str}-01.log"
+    assert log2.name == f"app_{today_str}-02.log"
+    assert log1 != log2
+
+    text1 = log1.read_text(encoding="utf-8")
+    assert "hidden_debug_line" not in text1
+    assert "visible_info_line_run1" in text1
+
+    text2 = log2.read_text(encoding="utf-8")
+    assert "visible_debug_line_run2" in text2
+    assert "visible_info_line_run1" not in text2
+
+    # 验证超过 14 天的历史日志（含旧版按天命名与新版按次命名）会被自动清理
+    old_legacy = tmp_path / "app_2026-12-01.log"
+    old_run = tmp_path / "app_2026-12-05-03.log"
+    recent_run = tmp_path / "app_2026-12-10-01.log"
+    for p in (old_legacy, old_run, recent_run):
+        p.write_text("x", encoding="utf-8")
+
+    removed = _cleanup_expired_logs(tmp_path, retention_days=14, today=date(2026, 12, 22))
+    assert removed == 2
+    assert not old_legacy.exists()
+    assert not old_run.exists()
+    assert recent_run.exists()
 
 

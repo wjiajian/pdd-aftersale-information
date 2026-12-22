@@ -6,9 +6,11 @@ import argparse
 import asyncio
 import ctypes
 import json
+import os
+import re
 import sys
 import time
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -22,8 +24,75 @@ from pdd_aftersale.notify import FeishuNotifier
 from pdd_aftersale.scraper import CaptchaHandler, PddLoginManager, run_daily_batch
 
 
-def _setup_logging(settings: Settings, debug: bool = False) -> None:
+LOG_RETENTION_DAYS = 14
+
+
+def _allocate_run_log_path(
+    log_dir: Path,
+    *,
+    today: date | None = None,
+    prefix: str = "app",
+) -> Path:
+    """按「日期-当日运行序号」原子分配本次运行的独立日志文件（如 app_2026-12-22-01.log）。"""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    date_str = (today or date.today()).isoformat()
+    pattern = re.compile(rf"^{re.escape(prefix)}_{re.escape(date_str)}-(\d+)\.log$")
+
+    max_seq = 0
+    for entry in log_dir.iterdir():
+        if not entry.is_file():
+            continue
+        match = pattern.match(entry.name)
+        if match:
+            max_seq = max(max_seq, int(match.group(1)))
+
+    seq = max_seq + 1
+    while True:
+        candidate = log_dir / f"{prefix}_{date_str}-{seq:02d}.log"
+        try:
+            fd = os.open(str(candidate), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            return candidate
+        except FileExistsError:
+            seq += 1
+
+
+def _cleanup_expired_logs(
+    log_dir: Path,
+    *,
+    retention_days: int = LOG_RETENTION_DAYS,
+    today: date | None = None,
+    prefix: str = "app",
+) -> int:
+    """清理超过保留天数的历史日志文件（兼容旧版按天与新版按次命名）。"""
+    if not log_dir.is_dir() or retention_days < 0:
+        return 0
+    cutoff = (today or date.today()) - timedelta(days=retention_days)
+    pattern = re.compile(rf"^{re.escape(prefix)}_(\d{{4}}-\d{{2}}-\d{{2}})(?:-\d+)?\.log$")
+    removed = 0
+    for entry in log_dir.iterdir():
+        if not entry.is_file():
+            continue
+        match = pattern.match(entry.name)
+        if not match:
+            continue
+        try:
+            file_date = date.fromisoformat(match.group(1))
+        except ValueError:
+            continue
+        if file_date < cutoff:
+            try:
+                entry.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def _setup_logging(settings: Settings, debug: bool = False) -> Path:
     settings.log_dir.mkdir(parents=True, exist_ok=True)
+    _cleanup_expired_logs(settings.log_dir, retention_days=LOG_RETENTION_DAYS)
+    log_path = _allocate_run_log_path(settings.log_dir)
     logger.remove()
     logger.add(
         sys.stderr,
@@ -31,12 +100,11 @@ def _setup_logging(settings: Settings, debug: bool = False) -> None:
         format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level:<7}</level> | {message}",
     )
     logger.add(
-        settings.log_dir / "app_{time:YYYY-MM-DD}.log",
+        log_path,
         level="DEBUG" if debug else "INFO",
-        rotation="00:00",
-        retention="14 days",
         encoding="utf-8",
     )
+    return log_path
 
 
 async def _cmd_db_check(settings: Settings) -> int:

@@ -184,7 +184,7 @@ Copy-Item config\shops.example.yaml config\shops.yaml
 
 ### 日志输出规则
 
-日志文件按天轮转保存在 `logs/app_YYYY-MM-DD.log`（保留 14 天）；定时任务启动器日志位于 `logs/launcher_YYYYMMDD.log`。
+日志文件按「日期-当日运行序号」独立保存为 `logs/app_YYYY-MM-DD-01.log`、`logs/app_YYYY-MM-DD-02.log`…（保留 14 天）；定时任务启动器日志位于 `logs/launcher_YYYY-MM-DD-01.log`…。
 
 - **正式运行模式**（默认）：
   - 终端与日志文件均为 `INFO` 级别；
