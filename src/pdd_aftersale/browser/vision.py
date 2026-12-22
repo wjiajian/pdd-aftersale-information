@@ -11,6 +11,7 @@ import base64
 import json
 import math
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -177,6 +178,28 @@ def _extract_json_objects(text: str) -> list[str]:
     return results
 
 
+_UNSET: Any = object()
+_DEFAULT_DASHSCOPE_THINKING_BUDGET = 1024
+
+
+def _format_exception(exc: Exception, *, timeout: float | None = None) -> str:
+    """格式化异常信息，避免 httpx.ReadTimeout 等 str(exc) 为空的异常在日志中显示空白。"""
+    name = type(exc).__name__
+    detail = str(exc).strip()
+    if isinstance(exc, httpx.TimeoutException) and timeout is not None:
+        if detail:
+            return f"{name}: {detail} (timeout={timeout:g}s)"
+        return f"{name} (timeout={timeout:g}s)"
+    if detail:
+        return f"{name}: {detail}"
+    return name
+
+
+def _is_dashscope_qwen_hybrid_thinking_model(base_url: str, model: str) -> bool:
+    """判断是否为 DashScope 兼容接口下的 Qwen3+ 混合思考模型（默认开启长思考易触发非流式超时）。"""
+    return "dashscope" in base_url.lower() and model.lower().startswith("qwen3")
+
+
 class VisionClickSolver:
     """调用多模态大模型输出点选类验证码的归一化点击坐标。"""
 
@@ -189,6 +212,8 @@ class VisionClickSolver:
         model: str | None = None,
         timeout: float | None = None,
         max_retries: int | None = None,
+        enable_thinking: bool | None = _UNSET,
+        thinking_budget: int | None = _UNSET,
     ) -> None:
         cfg = settings or Settings()
         raw_base_url = (base_url if base_url is not None else cfg.vlm_base_url).strip().rstrip("/")
@@ -199,6 +224,12 @@ class VisionClickSolver:
         self._model = (model if model is not None else cfg.vlm_model).strip()
         self._timeout = float(timeout if timeout is not None else cfg.vlm_timeout)
         self._max_retries = max(1, int(max_retries if max_retries is not None else cfg.vlm_max_retries))
+        self._enable_thinking: bool | None = (
+            cfg.vlm_enable_thinking if enable_thinking is _UNSET else enable_thinking
+        )
+        self._thinking_budget: int | None = (
+            cfg.vlm_thinking_budget if thinking_budget is _UNSET else thinking_budget
+        )
 
     @property
     def is_configured(self) -> bool:
@@ -229,7 +260,7 @@ class VisionClickSolver:
             "请定位指令要求点击的目标中心点，按约定只返回 JSON。"
         )
 
-        payload: dict[str, Any] = {
+        base_payload: dict[str, Any] = {
             "model": self._model,
             "temperature": 0.0,
             "max_tokens": 1536,
@@ -251,11 +282,56 @@ class VisionClickSolver:
             "Content-Type": "application/json",
         }
 
+        is_dashscope_qwen3 = _is_dashscope_qwen_hybrid_thinking_model(self._base_url, self._model)
+        disable_thinking_fallback = False
+        strip_auto_thinking = False
         last_error: Exception | None = None
+        attempts_made = 0
+
         for attempt in range(1, self._max_retries + 1):
+            attempts_made = attempt
+            payload = dict(base_payload)
+            auto_injected_thinking = False
+            if disable_thinking_fallback:
+                payload["enable_thinking"] = False
+                auto_injected_thinking = True
+            elif not strip_auto_thinking:
+                if self._enable_thinking is not None:
+                    payload["enable_thinking"] = self._enable_thinking
+                if self._thinking_budget is not None and self._enable_thinking is not False:
+                    payload["thinking_budget"] = self._thinking_budget
+                elif self._enable_thinking is None and is_dashscope_qwen3:
+                    # DashScope Qwen3+ 混合思考模型默认思考预算极高，非流式下易超时；默认限制预算防止卡死
+                    payload["thinking_budget"] = _DEFAULT_DASHSCOPE_THINKING_BUDGET
+                    auto_injected_thinking = True
+
+            req_t0 = time.perf_counter()
             try:
                 async with httpx.AsyncClient(timeout=self._timeout) as http:
                     resp = await http.post(url, headers=headers, json=payload)
+                elapsed = time.perf_counter() - req_t0
+                if resp.status_code != 200:
+                    resp_snippet = resp.text[:300]
+                    # 若自动注入的 DashScope 思考参数被某网关/模型版本拒绝，立即剥离并按纯净请求重发一次
+                    if (
+                        resp.status_code == 400
+                        and auto_injected_thinking
+                        and not strip_auto_thinking
+                        and any(
+                            kw in resp_snippet.lower()
+                            for kw in ("thinking_budget", "enable_thinking", "invalid_parameter", "unknown")
+                        )
+                    ):
+                        logger.debug(
+                            "VLM 网关不接受自动思考参数，剥离后重发纯净请求 (status=400): {}",
+                            resp_snippet,
+                        )
+                        strip_auto_thinking = True
+                        disable_thinking_fallback = False
+                        req_t0 = time.perf_counter()
+                        async with httpx.AsyncClient(timeout=self._timeout) as http:
+                            resp = await http.post(url, headers=headers, json=dict(base_payload))
+                        elapsed = time.perf_counter() - req_t0
                 if resp.status_code != 200:
                     msg = f"VLM HTTP {resp.status_code}: {resp.text[:300]}"
                     if resp.status_code in (400, 401, 403, 404):
@@ -266,8 +342,9 @@ class VisionClickSolver:
                 pair, reason = _parse_point_payload(content)
                 point = self._normalize(pair, reason=reason, raw=content)
                 logger.debug(
-                    "VLM 点选识别成功 (model={}, point=({:.3f}, {:.3f}), reason={})",
+                    "VLM 点选识别成功 (model={}, elapsed={:.1f}s, point=({:.3f}, {:.3f}), reason={})",
                     self._model,
+                    elapsed,
                     point.x_ratio,
                     point.y_ratio,
                     point.reason,
@@ -277,19 +354,63 @@ class VisionClickSolver:
                 if not exc.retryable:
                     raise
                 last_error = exc
+                elapsed = time.perf_counter() - req_t0
                 logger.debug(
-                    "VLM 点选识别第 {}/{} 次失败: {}", attempt, self._max_retries, exc
+                    "VLM 点选识别第 {}/{} 次失败 (elapsed={:.1f}s): {}",
+                    attempt,
+                    self._max_retries,
+                    elapsed,
+                    _format_exception(exc, timeout=self._timeout),
                 )
                 if attempt < self._max_retries:
                     await asyncio.sleep(min(1.5 * attempt, 4.0))
+            except httpx.ReadTimeout as exc:
+                last_error = exc
+                elapsed = time.perf_counter() - req_t0
+                err_text = _format_exception(exc, timeout=self._timeout)
+                logger.debug(
+                    "VLM 点选识别第 {}/{} 次失败 (elapsed={:.1f}s): {}",
+                    attempt,
+                    self._max_retries,
+                    elapsed,
+                    err_text,
+                )
+                # ReadTimeout 说明服务端已耗尽整段超时仍在思考；仅在可降级关闭思考模式时重试一次，
+                # 否则直接退出避免对相同 temperature=0 请求连续干等 2×VLM_TIMEOUT
+                can_disable_thinking = (
+                    attempt < self._max_retries
+                    and is_dashscope_qwen3
+                    and self._enable_thinking is None
+                    and not disable_thinking_fallback
+                    and not strip_auto_thinking
+                )
+                if can_disable_thinking:
+                    logger.debug(
+                        "VLM 思考推理超时，下一次重试将降级为 enable_thinking=False 以快速返回"
+                    )
+                    disable_thinking_fallback = True
+                    await asyncio.sleep(0.5)
+                    continue
+                break
             except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError) as exc:
                 last_error = exc
+                elapsed = time.perf_counter() - req_t0
                 logger.debug(
-                    "VLM 点选识别第 {}/{} 次失败: {}", attempt, self._max_retries, exc
+                    "VLM 点选识别第 {}/{} 次失败 (elapsed={:.1f}s): {}",
+                    attempt,
+                    self._max_retries,
+                    elapsed,
+                    _format_exception(exc, timeout=self._timeout),
                 )
                 if attempt < self._max_retries:
                     await asyncio.sleep(min(1.5 * attempt, 4.0))
-        raise VisionClickError(f"VLM 点选识别失败（已重试 {self._max_retries} 次）: {last_error}")
+
+        err_summary = (
+            _format_exception(last_error, timeout=self._timeout)
+            if last_error is not None
+            else "UnknownError"
+        )
+        raise VisionClickError(f"VLM 点选识别失败（已尝试 {attempts_made} 次）: {err_summary}")
 
     @staticmethod
     def _normalize(pair: list[float], *, reason: str, raw: str) -> ClickPoint:

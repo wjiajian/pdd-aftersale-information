@@ -80,6 +80,148 @@ def test_slider_solver_match_and_track() -> None:
     assert all(pt.delay_ms >= 8 for pt in track)
 
 
+def _make_pdd_dual_notch_rgba_pair(
+    *,
+    bg_size: tuple[int, int] = (320, 160),
+    real_gap: tuple[int, int] = (148, 86),
+    decoy_gap: tuple[int, int] = (232, 22),
+    vertical_strip: bool = False,
+    add_low_alpha_noise: bool = False,
+    slider_scale: float = 1.0,
+) -> tuple[bytes, bytes, tuple[int, int]]:
+    """构造贴近拼多多真实双缺口的 RGBA 滑块与带自然纹理+异高度假缺口+左侧强干扰的背景图。"""
+    import numpy as np
+
+    w, h = bg_size
+    rng = np.random.default_rng(42)
+    # 模拟自然风景渐变 + 中频纹理（森林/波浪）
+    yy, xx = np.mgrid[0:h, 0:w]
+    base = np.stack(
+        [
+            np.clip(75 + (yy / h) * 110 + 18 * np.sin(xx / 11.0), 0, 255),
+            np.clip(115 + (xx / w) * 65 + 16 * np.cos(yy / 9.0), 0, 255),
+            np.clip(95 + ((w - xx) / w) * 90 + 14 * np.sin((xx + yy) / 13.0), 0, 255),
+        ],
+        axis=-1,
+    )
+    noise = rng.integers(-12, 13, size=(h, w, 3))
+    bg_arr = np.clip(base + noise, 0, 255).astype(np.uint8)
+    bg = Image.fromarray(bg_arr, mode="RGB")
+
+    # 独特拼图轮廓（带顶部凸耳和右侧凸耳）
+    piece_w, piece_h = 56, 56
+    poly = [
+        (4, 12),
+        (18, 12),
+        (22, 2),
+        (34, 2),
+        (38, 12),
+        (46, 12),
+        (46, 22),
+        (54, 26),
+        (54, 38),
+        (46, 42),
+        (46, 52),
+        (4, 52),
+    ]
+    mask = Image.new("L", (piece_w, piece_h), 0)
+    ImageDraw.Draw(mask).polygon(poly, fill=255)
+
+    # 先从背景真缺口位置裁出原图做成滑块拼图块（带白色描边模拟真实拼块）
+    rx, ry = real_gap
+    cutout_rgb = bg.crop((rx, ry, rx + piece_w, ry + piece_h))
+    cutout_rgba = cutout_rgb.convert("RGBA")
+    cutout_rgba.putalpha(mask)
+
+    # 在背景上绘制左侧强边缘干扰（模拟容易导致 offset=11px 误匹配的左侧噪块）
+    bg_draw = ImageDraw.Draw(bg)
+    bg_draw.rectangle((10, ry + 4, 48, ry + 48), outline=(255, 255, 255), width=2)
+
+    # 在背景真缺口处叠加半透明暗罩 + 亮边轮廓
+    bg_rgba = bg.convert("RGBA")
+    dark_patch = Image.new("RGBA", (piece_w, piece_h), (0, 0, 0, 0))
+    ImageDraw.Draw(dark_patch).polygon(poly, fill=(10, 10, 10, 145), outline=(245, 245, 245, 235))
+    bg_rgba.alpha_composite(dark_patch, dest=(rx, ry))
+
+    # 在不同高度绘制拼多多式右上角假缺口干扰（更亮、反差也很强）
+    dx, dy = decoy_gap
+    decoy_patch = Image.new("RGBA", (piece_w, piece_h), (0, 0, 0, 0))
+    ImageDraw.Draw(decoy_patch).polygon(poly, fill=(20, 20, 20, 175), outline=(255, 255, 255, 255))
+    bg_rgba.alpha_composite(decoy_patch, dest=(dx, dy))
+
+    if vertical_strip:
+        slider_img = Image.new("RGBA", (piece_w + 8, h), (0, 0, 0, 0))
+        slider_img.paste(cutout_rgba, (4, ry), cutout_rgba)
+        if add_low_alpha_noise:
+            # 模拟 1~10 的微弱透明边缘噪点，测试阈值裁剪不被破坏
+            slider_img.putpixel((0, 0), (0, 0, 0, 5))
+            slider_img.putpixel((piece_w + 7, h - 1), (0, 0, 0, 8))
+    else:
+        slider_img = cutout_rgba
+        if slider_scale != 1.0:
+            slider_img = slider_img.resize(
+                (int(round(piece_w * slider_scale)), int(round(piece_h * slider_scale))),
+                Image.Resampling.LANCZOS,
+            )
+
+    bg_buf = io.BytesIO()
+    bg_rgba.convert("RGB").save(bg_buf, format="PNG")
+    s_buf = io.BytesIO()
+    slider_img.save(s_buf, format="PNG")
+    return s_buf.getvalue(), bg_buf.getvalue(), (piece_w, piece_h)
+
+
+def test_slider_solver_dual_notch_y_band_and_scale_alignment() -> None:
+    """验证 Alpha 轮廓+精确 Y 条带+左侧禁区可稳定排除拼多多异高度假缺口与最左侧误匹配。"""
+    solver = SliderSolver()
+
+    # 1. 小图 CSS 定位滑块（非整高竖条）+ 异高度假缺口 + 左侧干扰框
+    slider_bytes, bg_bytes, (pw, ph) = _make_pdd_dual_notch_rgba_pair(
+        real_gap=(148, 86), decoy_gap=(232, 22), vertical_strip=False
+    )
+    offset_css = solver.match_offset(
+        slider_bytes=slider_bytes,
+        background_bytes=bg_bytes,
+        rendered_bg_width=280.0,
+        rendered_bg_height=140.0,
+        rendered_slider_width=pw * (280.0 / 320.0),
+        rendered_slider_height=ph * (140.0 / 160.0),
+        slider_x_offset_css=8.0,
+        slider_y_offset_css=86.0 * (140.0 / 160.0),
+        strategy="auto",
+    )
+    expected_css = 148.0 * (280.0 / 320.0)
+    assert abs(offset_css - expected_css) <= 3.5
+
+    # 2. 整高透明竖条滑块 + 微弱 alpha 噪点 + 双缺口干扰
+    strip_bytes, bg_bytes2, _ = _make_pdd_dual_notch_rgba_pair(
+        real_gap=(162, 78),
+        decoy_gap=(228, 16),
+        vertical_strip=True,
+        add_low_alpha_noise=True,
+    )
+    # 竖条内 piece 粘贴在 x=4（crop_left=4），有效右移自然像素应接近 162 - 4 = 158
+    offset_nat = solver.match_offset(strip_bytes, bg_bytes2, strategy="auto")
+    assert abs(offset_nat - (162.0 - 4.0)) <= 4.0
+
+    # 3. 滑块与背景自然分辨率缩放比不一致（滑块 0.5x 自然尺寸，DOM 渲染尺寸正常）
+    half_slider_bytes, bg_bytes3, (pw3, ph3) = _make_pdd_dual_notch_rgba_pair(
+        real_gap=(174, 80), decoy_gap=(230, 18), vertical_strip=False, slider_scale=0.5
+    )
+    offset_rescaled = solver.match_offset(
+        slider_bytes=half_slider_bytes,
+        background_bytes=bg_bytes3,
+        rendered_bg_width=320.0,
+        rendered_bg_height=160.0,
+        rendered_slider_width=float(pw3),
+        rendered_slider_height=float(ph3),
+        slider_x_offset_css=6.0,
+        slider_y_offset_css=80.0,
+        strategy="auto",
+    )
+    assert abs(offset_rescaled - 174.0) <= 4.0
+
+
 def test_ssh_known_hosts_strict_verification(tmp_path: Path) -> None:
     key = asyncssh.generate_private_key("ssh-ed25519")
     pub_line = key.export_public_key().decode("ascii").strip()

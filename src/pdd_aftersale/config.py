@@ -84,6 +84,7 @@ class Settings(BaseSettings):
         alias="RATE_LIMIT_BACKOFF_SCHEDULE",
     )
     max_consecutive_failures: int = Field(default=5, ge=1, alias="MAX_CONSECUTIVE_FAILURES")
+    slider_max_attempts: int = Field(default=8, ge=1, le=15, alias="SLIDER_MAX_ATTEMPTS")
 
     # 多模态大模型（点选类验证码求解，走 OpenAI 兼容 /chat/completions HTTP 接口）
     # 默认指向通义千问 DashScope 兼容模式；切 DeepSeek 只需改 VLM_BASE_URL / VLM_MODEL / VLM_API_KEY
@@ -94,6 +95,8 @@ class Settings(BaseSettings):
     vlm_model: str = Field(default="qwen-vl-max", alias="VLM_MODEL")
     vlm_timeout: float = Field(default=45.0, ge=5.0, alias="VLM_TIMEOUT")
     vlm_max_retries: int = Field(default=2, ge=1, le=5, alias="VLM_MAX_RETRIES")
+    vlm_enable_thinking: bool | None = Field(default=None, alias="VLM_ENABLE_THINKING")
+    vlm_thinking_budget: int | None = Field(default=None, alias="VLM_THINKING_BUDGET")
 
     # 飞书自定义机器人告警
     feishu_webhook_url: str = Field(default="", alias="FEISHU_WEBHOOK_URL")
@@ -114,6 +117,40 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_str(cls, value: Any) -> str:
         return str(value).strip() if value is not None else ""
+
+    @field_validator("vlm_enable_thinking", mode="before")
+    @classmethod
+    def _validate_vlm_enable_thinking(cls, value: Any) -> bool | None:
+        if value is None or isinstance(value, bool):
+            return value
+        raw = str(value).strip().lower()
+        if not raw:
+            return None
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        raise ValueError(f"VLM_ENABLE_THINKING 必须为布尔值或留空: {value!r}")
+
+    @field_validator("vlm_thinking_budget", mode="before")
+    @classmethod
+    def _validate_vlm_thinking_budget(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError(f"VLM_THINKING_BUDGET 必须为正整数或留空: {value!r}")
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return None
+            value = raw
+        try:
+            budget = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"VLM_THINKING_BUDGET 必须为正整数或留空: {value!r}") from exc
+        if budget < 1:
+            raise ValueError(f"VLM_THINKING_BUDGET 必须大于 0: {budget}")
+        return budget
 
     @field_validator("schedule_time", mode="before")
     @classmethod

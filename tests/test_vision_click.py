@@ -888,4 +888,356 @@ async def test_watchdog_captcha_failure_propagates_to_main_flow() -> None:
         await scraper.close()
 
 
+def test_settings_vlm_thinking_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VLM_ENABLE_THINKING", "")
+    monkeypatch.setenv("VLM_THINKING_BUDGET", "")
+    cfg_default = Settings()
+    assert cfg_default.vlm_enable_thinking is None
+    assert cfg_default.vlm_thinking_budget is None
+
+    monkeypatch.setenv("VLM_ENABLE_THINKING", "false")
+    monkeypatch.setenv("VLM_THINKING_BUDGET", "512")
+    cfg_set = Settings()
+    assert cfg_set.vlm_enable_thinking is False
+    assert cfg_set.vlm_thinking_budget == 512
+
+    monkeypatch.setenv("VLM_THINKING_BUDGET", "0")
+    with pytest.raises(ValueError):
+        Settings()
+
+
+async def test_vision_solver_dashscope_qwen3_thinking_budget_and_timeout_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DashScope Qwen3 默认注入 thinking_budget；首次 ReadTimeout 后自动降级为 enable_thinking=False。"""
+    import httpx
+    import pdd_aftersale.browser.vision as vision_mod
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(vision_mod.asyncio, "sleep", fake_sleep)
+
+    sent_payloads: list[dict[str, Any]] = []
+    outcome_seq: list[Any] = [httpx.ReadTimeout(""), '{"point": [420, 680], "reason": "数字7"}']
+
+    class _Resp:
+        def __init__(self, content: str, status_code: int = 200, text: str = "") -> None:
+            self.status_code = status_code
+            self.text = text
+            self._content = content
+
+        def json(self) -> dict[str, Any]:
+            return {"choices": [{"message": {"content": self._content}}]}
+
+    class _Client:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "_Client":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> _Resp:
+            sent_payloads.append(dict(json))
+            action = outcome_seq.pop(0)
+            if isinstance(action, Exception):
+                raise action
+            return _Resp(action)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+
+    solver = VisionClickSolver(
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        api_key="sk-test",
+        model="qwen3.8-flash",
+        timeout=45.0,
+        max_retries=2,
+        enable_thinking=None,
+        thinking_budget=None,
+    )
+    pt = await solver.solve(b"\x89PNG fake", "请点击正对着你的数字")
+    assert (pt.x_ratio, pt.y_ratio) == pytest.approx((0.42, 0.68))
+    assert len(sent_payloads) == 2
+    assert sent_payloads[0].get("thinking_budget") == 1024
+    assert "enable_thinking" not in sent_payloads[0]
+    assert sent_payloads[1].get("enable_thinking") is False
+    assert "thinking_budget" not in sent_payloads[1]
+
+    # 两次都空消息 ReadTimeout 时，异常消息不能再为空白，必须包含异常类型与超时秒数
+    sent_payloads.clear()
+    outcome_seq[:] = [httpx.ReadTimeout(""), httpx.ReadTimeout("")]
+    with pytest.raises(VisionClickError, match=r"ReadTimeout \(timeout=45s\)"):
+        await solver.solve(b"\x89PNG fake", "请点击正对着你的数字")
+    assert len(sent_payloads) == 2
+
+    # 非思考模型遇到 ReadTimeout 不应盲目干等两次完整超时，直接快速交还上层刷新换题
+    sent_payloads.clear()
+    outcome_seq[:] = [httpx.ReadTimeout(""), httpx.ReadTimeout("")]
+    solver_plain = VisionClickSolver(
+        base_url="https://api.example.com/v1",
+        api_key="sk-test",
+        model="deepseek-vl2",
+        timeout=30.0,
+        max_retries=2,
+        enable_thinking=None,
+        thinking_budget=None,
+    )
+    with pytest.raises(VisionClickError, match=r"已尝试 1 次.*ReadTimeout \(timeout=30s\)"):
+        await solver_plain.solve(b"\x89PNG fake", "请点击目标")
+    assert len(sent_payloads) == 1
+    assert "thinking_budget" not in sent_payloads[0]
+    assert "enable_thinking" not in sent_payloads[0]
+
+
+async def test_vision_solver_strips_auto_thinking_param_on_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """若网关对自动注入的 thinking_budget 返回 400，应自动剥离后按纯净参数重发并成功。"""
+    import httpx
+
+    sent_payloads: list[dict[str, Any]] = []
+    responses = [
+        (400, '{"error": "unknown parameter: thinking_budget"}'),
+        (200, '{"point": [500, 500], "reason": "ok"}'),
+    ]
+
+    class _Resp:
+        def __init__(self, code: int, body: str) -> None:
+            self.status_code = code
+            self.text = body
+
+        def json(self) -> dict[str, Any]:
+            return {"choices": [{"message": {"content": self.text}}]}
+
+    class _Client:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "_Client":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def post(self, url: str, headers: dict[str, str], json: dict[str, Any]) -> _Resp:
+            sent_payloads.append(dict(json))
+            code, body = responses.pop(0)
+            return _Resp(code, body)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+
+    solver = VisionClickSolver(
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        api_key="sk-test",
+        model="qwen3-custom",
+        timeout=20.0,
+        max_retries=1,
+        enable_thinking=None,
+        thinking_budget=None,
+    )
+    pt = await solver.solve(b"\x89PNG fake", "请点击目标")
+    assert (pt.x_ratio, pt.y_ratio) == pytest.approx((0.5, 0.5))
+    assert len(sent_payloads) == 2
+    assert "thinking_budget" in sent_payloads[0]
+    assert "thinking_budget" not in sent_payloads[1]
+
+
+async def test_click_refresh_waits_for_image_change_and_propagates_last_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """点刷新后若首次轮询仍是旧图，应继续轮询等待新图就绪（即使题面文案相同）；全部失败应透传最近错误。"""
+    import pdd_aftersale.scraper.captcha as captcha_mod
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(captcha_mod.asyncio, "sleep", fake_sleep)
+
+    old_info = _click_info("请点击正对着你的数字")
+    old_info["image"]["src"] = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="
+    new_info = _click_info("请点击正对着你的数字")
+    new_info["image"]["src"] = "data:image/png;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+
+    class _SeqSolver:
+        is_configured = True
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def solve(self, image_bytes: bytes, instruction: str, *, mime: str = "image/png") -> ClickPoint:
+            self.calls += 1
+            if self.calls == 1:
+                raise VisionClickError("VLM 点选识别失败（已尝试 1 次）: ReadTimeout (timeout=45s)")
+            return ClickPoint(x_ratio=0.6, y_ratio=0.4, reason="新图数字")
+
+    # 检测序列：
+    # 1. 初始 old_info（第1轮 VLM 超时跳过点击）
+    # 2. 第1轮后复检仍在 old_info -> 点击刷新按钮
+    # 3. 刷新轮询1：仍返回 old_info（未换图，继续轮询）
+    # 4. 刷新轮询2：返回 new_info（同题面但 src 已更新，跳出轮询进入第2轮）
+    # 5. 第2轮点击前实时坐标 new_info
+    # 6. 第2轮点击后复检消失 -> 通过
+    client = _FakeClient([old_info, old_info, old_info, new_info, new_info, {"present": False}])
+    solver = _SeqSolver()
+    handler = CaptchaHandler(
+        solver=object(),  # type: ignore[arg-type]
+        click_solver=solver,  # type: ignore[arg-type]
+        max_attempts=3,
+        screenshot_dir=tmp_path,
+    )
+    ok = await handler.handle_if_present(client, "space", "p1", "test")  # type: ignore[arg-type]
+    assert ok is True
+    assert solver.calls == 2
+    # 1 次刷新点击(3 events) + 1 次目标点击(3 events) = 6
+    assert len(client.cdp_events) == 6
+
+    # 若全部尝试都因 ReadTimeout 失败，最终 CaptchaFailedError 应携带最近错误原因
+    client_fail = _FakeClient([old_info for _ in range(10)])
+    handler_fail = CaptchaHandler(
+        solver=object(),  # type: ignore[arg-type]
+        click_solver=_StubClickSolver(VisionClickError("VLM 点选识别失败（已尝试 1 次）: ReadTimeout (timeout=45s)")),  # type: ignore[arg-type]
+        max_attempts=2,
+        screenshot_dir=tmp_path,
+    )
+    with pytest.raises(CaptchaFailedError, match=r"ReadTimeout \(timeout=45s\)"):
+        await handler_fail.handle_if_present(client_fail, "space", "p1", "test")  # type: ignore[arg-type]
+
+
+async def test_click_live_image_src_change_recomputes_even_when_instruction_same(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """推理期间题面文案相同但图片 src 已变化时，不应按旧图坐标误点，而应重算新图。"""
+    import pdd_aftersale.scraper.captcha as captcha_mod
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(captcha_mod.asyncio, "sleep", fake_sleep)
+
+    img_a = _click_info("请点击正对着你的数字")
+    img_a["image"]["src"] = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="
+    img_b = _click_info("请点击正对着你的数字")
+    img_b["image"]["src"] = "data:image/png;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+
+    client = _FakeClient([img_a, img_b, img_b, {"present": False}])
+    solver = _StubClickSolver(ClickPoint(x_ratio=0.5, y_ratio=0.5, reason="ok"))
+    handler = CaptchaHandler(
+        solver=object(),  # type: ignore[arg-type]
+        click_solver=solver,  # type: ignore[arg-type]
+        max_attempts=3,
+        screenshot_dir=tmp_path,
+    )
+    ok = await handler.handle_if_present(client, "space", "p1", "test")  # type: ignore[arg-type]
+    assert ok is True
+    assert len(solver.calls) == 2
+    # 第 1 轮检测到图片变化跳过误点，仅第 2 轮点击一次（3 个鼠标事件）
+    assert len(client.cdp_events) == 3
+
+
+async def test_slider_retry_strategy_skips_redundant_refresh_and_alternates_modes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """验证滑块重试策略：自动换图时跳过重复点击刷新、未换图时轮询等待刷新、支持可配置次数与策略轮换。"""
+    import pdd_aftersale.scraper.captcha as captcha_mod
+    from pdd_aftersale.browser.slider import TrackPoint
+
+    async def fake_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(captcha_mod.asyncio, "sleep", fake_sleep)
+
+    def _slider(bg_b64: str) -> dict[str, Any]:
+        return {
+            "present": True,
+            "kind": "pdd_slider",
+            "bg": {
+                "src": f"data:image/png;base64,{bg_b64}",
+                "x": 100.0,
+                "y": 200.0,
+                "width": 280.0,
+                "height": 140.0,
+            },
+            "sliderImg": {
+                "src": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==",
+                "x": 108.0,
+                "y": 270.0,
+                "width": 48.0,
+                "height": 48.0,
+            },
+            "handleRect": {"x": 100.0, "y": 360.0, "width": 40.0, "height": 40.0},
+            "refreshRect": {"x": 350.0, "y": 345.0, "width": 20.0, "height": 20.0},
+            "boxText": "请向右滑块完成拼图",
+        }
+
+    class _RecordingSliderClient(_FakeClient):
+        def __init__(self, click_detections: list[dict[str, Any]], slider_detections: list[dict[str, Any]]) -> None:
+            super().__init__(click_detections, slider_detections)
+            self.drag_calls: list[dict[str, Any]] = []
+
+        async def drag_slider(self, **kwargs: Any) -> dict[str, Any]:
+            self.drag_calls.append(kwargs)
+            return {"ok": True}
+
+    class _RecordingSliderSolver:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def match_offset(self, **kwargs: Any) -> float:
+            self.calls.append(kwargs)
+            return 140.0
+
+        def build_human_track(self, start_x: float, start_y: float, distance_x: float) -> list[TrackPoint]:
+            return [TrackPoint(x=start_x + distance_x, y=start_y, delay_ms=10)]
+
+    bg1 = "iVBORw0KGgoAAAANSUhEUg=="
+    bg2 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+    bg3 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+    # 场景过程（slider_max_attempts=6）：
+    # Attempt 1 (bg1): 拖动后页面已自动换图成 bg2 -> 不点击刷新按钮
+    # Attempt 2 (bg2): 拖动后仍是 bg2 -> 点击刷新按钮 -> 轮询 1 仍是 bg2 -> 轮询 2 变成 bg3
+    # Attempt 3 (bg3): 拖动后仍是 bg3 -> 自动换图成 bg1（测试 strategy 轮换到第 4 次 canny）
+    # Attempt 4 (bg1): 拖动后通过（弹窗消失）
+    client = _RecordingSliderClient(
+        click_detections=[{"present": False} for _ in range(15)],
+        slider_detections=[
+            _slider(bg1),  # handle_if_present 初始检测
+            _slider(bg2),  # Attempt 1 拖动后复检 -> 自动换图为 bg2（不点刷新）
+            _slider(bg2),  # Attempt 2 拖动后复检 -> 仍是 bg2（点刷新）
+            _slider(bg2),  # Attempt 2 刷新轮询 1 -> 仍是 bg2，继续等
+            _slider(bg3),  # Attempt 2 刷新轮询 2 -> 换图为 bg3，跳出轮询
+            _slider(bg1),  # Attempt 3 拖动后复检 -> 自动换图为 bg1
+            {"present": False},  # Attempt 4 拖动后复检 -> 消失
+            {"present": False},  # 延迟轮询 1
+            {"present": False},  # 延迟轮询 2
+            {"present": False},  # 延迟轮询 3 -> 通过
+        ],
+    )
+    solver = _RecordingSliderSolver()
+    settings = Settings(SLIDER_MAX_ATTEMPTS=8)
+    handler = CaptchaHandler(
+        solver=solver,  # type: ignore[arg-type]
+        settings=settings,
+        screenshot_dir=tmp_path,
+        debug=True,
+    )
+    assert handler._slider_max_attempts == 8
+
+    ok = await handler.handle_if_present(client, "space", "p1", "test_slider")  # type: ignore[arg-type]
+    assert ok is True
+    assert len(client.drag_calls) == 4
+    # 仅 Attempt 2 未自动换图时点了 1 次刷新按钮（3 个 CDP 鼠标事件）
+    assert len(client.cdp_events) == 3
+    # 验证策略轮换（1~3 为 auto，第 4 次切换为 canny）且传入了完整 DOM 几何参数
+    assert [c["strategy"] for c in solver.calls] == ["auto", "auto", "auto", "canny"]
+    assert solver.calls[0]["slider_y_offset_css"] == pytest.approx(70.0)
+    assert solver.calls[0]["rendered_bg_height"] == pytest.approx(140.0)
+    assert solver.calls[0]["slider_x_offset_css"] == pytest.approx(8.0)
+
+
+
+
 
