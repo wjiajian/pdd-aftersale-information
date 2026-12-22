@@ -11,6 +11,11 @@ from .login import (
     is_authenticated_pdd_url,
     is_login_url,
 )
+from .overlays import (
+    OverlayDismissReport,
+    build_dismiss_overlays_js,
+    dismiss_non_captcha_overlays,
+)
 from .pdd_pages import (
     AftersaleDetailResult,
     OrderProductResult,
@@ -27,6 +32,7 @@ __all__ = [
     "CaptchaHandler",
     "LoginResult",
     "OrderProductResult",
+    "OverlayDismissReport",
     "PDD_HOME_URL",
     "PDD_LOGIN_URL",
     "PageElementCheckError",
@@ -35,6 +41,8 @@ __all__ = [
     "PddShopScraper",
     "ShopLoginExpiredError",
     "SilentRateLimitError",
+    "build_dismiss_overlays_js",
+    "dismiss_non_captcha_overlays",
     "is_authenticated_pdd_url",
     "is_login_url",
     "run_daily_batch",

@@ -20,6 +20,7 @@ from pdd_aftersale.scraper.login import (
     ShopLoginExpiredError,
     is_login_url,
 )
+from pdd_aftersale.scraper.overlays import dismiss_non_captcha_overlays
 
 AFTERSALE_DETAIL_PATH_TPL = "/aftersales-ssr/detail?id={aftersale_id}&orderSn={order_id}"
 ORDER_LIST_URL = "https://mms.pinduoduo.com/orders/list?tab=0"
@@ -1274,114 +1275,19 @@ class PddShopScraper:
         msg = str(exc).lower()
         return "intercepts pointer events" in msg or "none can receive input" in msg
 
-    async def _dismiss_non_captcha_overlays(self) -> dict[str, Any]:
-        """清理遮挡「查询」按钮或页面交互的非验证码浮层（如「新消息(10)」通知条及透明遮罩）。
-
-        严格保护验证码容器与包含「查询」按钮的主布局祖先节点，绝不误伤验证码弹窗。
-        """
-        try:
-            result = await self._client.evaluate(
-                self._space_name,
-                r"""(() => {
-                    const captchaRe = /请(?:依次|按顺序)?点击|安全验证|人机验证|请向右滑块|拖动滑块/;
-                    const isCaptcha = (el) => {
-                        if (!el) return false;
-                        if (el.closest && el.closest('.captcha-wrapper, .captcha-wrapper__slider, [class*="captcha"], [class*="Captcha"]')) {
-                            return true;
-                        }
-                        const cls = String(el.className || '').toLowerCase();
-                        if (cls.includes('captcha') || cls.includes('slider-item') || cls.includes('verify')) {
-                            return true;
-                        }
-                        const txt = (el.innerText || '').slice(0, 200);
-                        return captchaRe.test(txt);
-                    };
-
-                    const queryBtn = [...document.querySelectorAll('button')].find(btn => {
-                        const t = (btn.innerText || '').trim();
-                        if (t !== '查询' && !t.includes('查询')) return false;
-                        const r = btn.getBoundingClientRect();
-                        return r.width > 0 && r.height > 0;
-                    }) || null;
-
-                    const cleared = [];
-                    const neutralize = (el, reason) => {
-                        if (!el || el === document.body || el === document.documentElement) return false;
-                        if (queryBtn && (el === queryBtn || el.contains(queryBtn))) return false;
-                        if (isCaptcha(el)) return false;
-                        // 优先点浮层自带的关闭/收起图标
-                        const closeBtn = [...el.querySelectorAll(
-                            '[class*="close"], [class*="Close"], [aria-label*="关闭"], [title*="关闭"]'
-                        )].find(c => {
-                            const r = c.getBoundingClientRect();
-                            return r.width > 4 && r.height > 4 && r.width <= 48 && r.height <= 48;
-                        });
-                        if (closeBtn) {
-                            try { closeBtn.click(); } catch {}
-                        }
-                        el.style.pointerEvents = 'none';
-                        cleared.push({ reason, tag: el.tagName, cls: String(el.className || '').slice(0, 80) });
-                        return true;
-                    };
-
-                    // 1. 直接检测「查询」按钮中心点是否被上层元素遮挡，逐层消除遮挡节点（最多 5 层）
-                    if (queryBtn) {
-                        const r = queryBtn.getBoundingClientRect();
-                        const cx = r.left + r.width / 2;
-                        const cy = r.top + r.height / 2;
-                        for (let i = 0; i < 5; i++) {
-                            const hit = document.elementFromPoint(cx, cy);
-                            if (!hit || hit === queryBtn || queryBtn.contains(hit)) break;
-                            if (isCaptcha(hit)) break;
-                            // 向上找到最外层但不包含 queryBtn 的浮层/遮罩容器
-                            let target = hit;
-                            while (
-                                target.parentElement &&
-                                target.parentElement !== document.body &&
-                                target.parentElement !== document.documentElement &&
-                                !target.parentElement.contains(queryBtn) &&
-                                !isCaptcha(target.parentElement)
-                            ) {
-                                const st = window.getComputedStyle(target.parentElement);
-                                if (st.position === 'fixed' || st.position === 'absolute' || Number(st.zIndex) > 0) {
-                                    target = target.parentElement;
-                                } else {
-                                    break;
-                                }
-                            }
-                            if (!neutralize(target, 'blocking_query_btn')) break;
-                        }
-                    }
-
-                    // 2. 主动将常见常驻「新消息」浮层设为不拦截鼠标事件
-                    const noticeEls = [...document.querySelectorAll('div, section, aside')].filter(el => {
-                        if (queryBtn && (el === queryBtn || el.contains(queryBtn))) return false;
-                        if (isCaptcha(el)) return false;
-                        const st = window.getComputedStyle(el);
-                        if (st.position !== 'fixed' && st.position !== 'sticky') return false;
-                        if (st.display === 'none' || st.visibility === 'hidden' || st.pointerEvents === 'none') return false;
-                        const txt = (el.innerText || '').trim();
-                        return /新消息\s*[（(]?\s*\d*/.test(txt) && txt.length < 120;
-                    });
-                    for (const el of noticeEls) {
-                        neutralize(el, 'new_message_notice');
-                    }
-
-                    return { clearedCount: cleared.length, cleared };
-                })()""",
-                page=self._order_page,
-            )
-            if isinstance(result, dict) and result.get("clearedCount"):
-                (logger.info if self._debug else logger.debug)(
-                    "[{}] 已清理 {} 个遮挡页面的非验证码浮层: {}",
-                    self._shop.shop_name,
-                    result["clearedCount"],
-                    result.get("cleared"),
-                )
-            return result if isinstance(result, dict) else {"clearedCount": 0, "cleared": []}
-        except Exception as exc:
-            logger.debug("[{}] 清理页面非验证码浮层时忽略异常: {}", self._shop.shop_name, exc)
-            return {"clearedCount": 0, "cleared": []}
+    async def _dismiss_non_captcha_overlays(self, page_label: str | None = None) -> dict[str, Any]:
+        """清理非验证码公告弹窗、新手引导、全屏遮罩及角落悬浮窗（严格保护验证码与规格编码 Tooltip）。"""
+        target_page = page_label or self._order_page
+        report = await dismiss_non_captcha_overlays(
+            self._client,
+            self._space_name,
+            page_label=target_page,
+            shop_name=self._shop.shop_name,
+            debug=self._debug,
+            target_selectors=('input[placeholder="请输入完整订单编号"]',),
+            target_button_texts=("查询",),
+        )
+        return report.to_dict()
 
     async def _click_query_button(self, order_id: str) -> None:
         """点击订单列表页「查询」按钮；遇到消息浮层遮挡时自动清理并重试，必要时回退 DOM click。"""

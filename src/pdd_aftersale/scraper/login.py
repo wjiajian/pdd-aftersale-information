@@ -14,6 +14,7 @@ from loguru import logger
 from pdd_aftersale.browser import EgoBridgeClient
 from pdd_aftersale.config import ShopConfig
 from pdd_aftersale.scraper.captcha import CaptchaHandler
+from pdd_aftersale.scraper.overlays import dismiss_non_captcha_overlays
 
 PDD_LOGIN_URL = "https://mms.pinduoduo.com/login"
 PDD_HOME_URL = "https://mms.pinduoduo.com/home"
@@ -324,6 +325,21 @@ class PddLoginManager:
                 elapsed_sec=round(time.perf_counter() - started, 2),
             )
 
+        # 清理登录页上的客服浮标或活动宣传弹窗（严格保护登录卡片、验证码与二次验证弹窗）
+        await dismiss_non_captcha_overlays(
+            client,
+            space_name,
+            page_label=page_label,
+            shop_name=shop.shop_name,
+            debug=self._debug,
+            target_selectors=(
+                "#usernameId",
+                "#passwordId",
+                '[data-tracking-click-viewid="password_log"]',
+            ),
+            target_button_texts=("登录",),
+        )
+
         # 2. 若当前停留在「扫码登录」，切换至「账号登录」页签
         if not (form_state.get("usernameVisible") and form_state.get("passwordVisible")):
             await self._switch_to_account_tab(client, space_name, shop, page_label)
@@ -343,6 +359,15 @@ class PddLoginManager:
                 await asyncio.sleep(0.5)
                 confirm_url = await client.url(space_name, page=page_label)
                 if is_authenticated_pdd_url(confirm_url):
+                    # 登录后自动清理首页可能立即弹出的公告弹窗、新手引导或悬浮挂件
+                    await dismiss_non_captcha_overlays(
+                        client,
+                        space_name,
+                        page_label=page_label,
+                        shop_name=shop.shop_name,
+                        debug=self._debug,
+                        target_button_texts=(),
+                    )
                     elapsed = round(time.perf_counter() - started, 2)
                     logger.info(
                         "[{}] 拼多多商家后台自动登录成功 (captcha_solved={}, elapsed={}s)",
