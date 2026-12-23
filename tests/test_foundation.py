@@ -1077,3 +1077,27 @@ def test_setup_logging_file_level_respects_debug(tmp_path: Path) -> None:
     assert recent_run.exists()
 
 
+def test_setup_logging_and_main_under_pythonw_none_stderr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """模拟 Windows pythonw.exe 无控制台环境（sys.stderr/sys.stdout 为 None）：日志正常写入且未捕获异常落盘。"""
+    import pdd_aftersale.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod.sys, "stderr", None)
+    monkeypatch.setattr(cli_mod.sys, "stdout", None)
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+
+    async def boom(*args, **kwargs) -> int:
+        raise RuntimeError("simulated_pythonw_failure")
+
+    monkeypatch.setattr(cli_mod, "_cmd_run", boom)
+    rc = cli_mod.main(["run"])
+    assert rc == 1
+
+    log_files = list(tmp_path.glob("app_*.log"))
+    assert len(log_files) == 1
+    content = log_files[0].read_text(encoding="utf-8")
+    assert "simulated_pythonw_failure" in content
+    assert "命令 run 执行异常退出" in content
+
+

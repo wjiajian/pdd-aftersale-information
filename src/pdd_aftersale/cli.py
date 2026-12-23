@@ -95,15 +95,17 @@ def _setup_logging(settings: Settings, debug: bool = False) -> Path:
     log_path = _allocate_run_log_path(settings.log_dir)
     logger.remove()
     logger.add(
-        sys.stderr,
-        level="DEBUG" if debug else "INFO",
-        format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level:<7}</level> | {message}",
-    )
-    logger.add(
         log_path,
         level="DEBUG" if debug else "INFO",
         encoding="utf-8",
     )
+    # Windows 定时任务通过 pythonw.exe 无控制台运行时 sys.stderr 为 None，需跳过控制台 sink
+    if sys.stderr is not None:
+        logger.add(
+            sys.stderr,
+            level="DEBUG" if debug else "INFO",
+            format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level:<7}</level> | {message}",
+        )
     return log_path
 
 
@@ -593,43 +595,47 @@ def main(argv: Sequence[str] | None = None) -> int:
     debug_flag = bool(getattr(args, "debug", False)) or settings.debug
     _setup_logging(settings, debug=debug_flag)
 
-    if args.command == "env-check":
-        return _cmd_env_check()
-    if args.command == "db-check":
-        return asyncio.run(_cmd_db_check(settings))
-    if args.command == "feishu-check":
-        return asyncio.run(_cmd_feishu_check(settings))
-    if args.command == "vision-check":
-        return asyncio.run(
-            _cmd_vision_check(settings, args.image, args.instruction, crop=args.crop)
-        )
-    if args.command == "ego-check":
-        return asyncio.run(_cmd_ego_check(settings, test_space=args.test_space))
-    if args.command == "ego-parallel-check":
-        return asyncio.run(_cmd_ego_parallel_check(settings, target_url=args.url))
-    if args.command == "login":
-        return asyncio.run(
-            _cmd_login(
-                settings,
-                shop_ids=args.shop_ids,
-                force=args.force,
-                debug=debug_flag,
+    try:
+        if args.command == "env-check":
+            return _cmd_env_check()
+        if args.command == "db-check":
+            return asyncio.run(_cmd_db_check(settings))
+        if args.command == "feishu-check":
+            return asyncio.run(_cmd_feishu_check(settings))
+        if args.command == "vision-check":
+            return asyncio.run(
+                _cmd_vision_check(settings, args.image, args.instruction, crop=args.crop)
             )
-        )
-    if args.command == "run":
-        return asyncio.run(
-            _cmd_run(
-                settings,
-                dt_str=args.dt,
-                all_dates=args.all_dates,
-                shop_ids=args.shop_ids,
-                limit=args.limit,
-                include_filled=args.include_filled,
-                dry_run=args.dry_run,
-                debug=debug_flag,
+        if args.command == "ego-check":
+            return asyncio.run(_cmd_ego_check(settings, test_space=args.test_space))
+        if args.command == "ego-parallel-check":
+            return asyncio.run(_cmd_ego_parallel_check(settings, target_url=args.url))
+        if args.command == "login":
+            return asyncio.run(
+                _cmd_login(
+                    settings,
+                    shop_ids=args.shop_ids,
+                    force=args.force,
+                    debug=debug_flag,
+                )
             )
-        )
-    return 1
+        if args.command == "run":
+            return asyncio.run(
+                _cmd_run(
+                    settings,
+                    dt_str=args.dt,
+                    all_dates=args.all_dates,
+                    shop_ids=args.shop_ids,
+                    limit=args.limit,
+                    include_filled=args.include_filled,
+                    dry_run=args.dry_run,
+                    debug=debug_flag,
+                )
+            )
+        return 1
+    except Exception:
+        logger.exception("命令 {} 执行异常退出", args.command)
+        return 1
 
 
 if __name__ == "__main__":
