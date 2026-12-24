@@ -24,6 +24,7 @@ from pdd_aftersale.scraper.overlays import dismiss_non_captcha_overlays
 
 AFTERSALE_DETAIL_PATH_TPL = "/aftersales-ssr/detail?id={aftersale_id}&orderSn={order_id}"
 ORDER_LIST_URL = "https://mms.pinduoduo.com/orders/list?tab=0"
+OLD_ORDER_LIST_URL = "https://mms.pinduoduo.com/orders/list/old"
 ORDER_SEARCH_INPUT = 'css=input[placeholder="请输入完整订单编号"]'
 
 _NEXT_DATA_RE = re.compile(r'<script\s+id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
@@ -1053,25 +1054,256 @@ class PddShopScraper:
         await self._ensure_logged_in(self._order_page, allow_relogin=True, wait_order_ready=True)
         await self._check_captcha_on_page(self._order_page, f"{self._shop.shop_id}_order_{order_id}")
 
+        # 确保每次查询从默认「全部订单(近3个月)」视图开始（防止上次切回异常残留旧视图）
+        current_url = await self._client.url(self._space_name, page=self._order_page)
+        if self._is_old_order_list_url(current_url):
+            await self._switch_order_list_view(
+                old_orders=False,
+                context_tag=f"{self._shop.shop_id}_ensure_recent_{order_id}",
+            )
+
         # 先移开鼠标收起可能残留的悬浮框
         async with self._page_lock:
             await self._move_mouse_cdp(self._order_page, 5.0, 5.0)
 
-        # 1. 填入订单号并严格校验输入框值已生效
+        # 1~2. 先在近 3 个月订单页查询；若未查到则自动切到「3个月前订单」兜底查询，完成后切回默认视图
+        status = await self._search_order_on_current_view(order_id)
+        switched_to_old = False
+        try:
+            if status == "empty":
+                (logger.info if self._debug else logger.debug)(
+                    "[{}] 近3个月订单页未查到订单 {}，切换至「3个月前订单」兜底查询...",
+                    self._shop.shop_name,
+                    order_id,
+                )
+                await self._switch_order_list_view(
+                    old_orders=True,
+                    context_tag=f"{self._shop.shop_id}_old_order_{order_id}",
+                )
+                switched_to_old = True
+                async with self._page_lock:
+                    await self._move_mouse_cdp(self._order_page, 5.0, 5.0)
+                status = await self._search_order_on_current_view(order_id)
+                if status == "empty":
+                    raise PageElementCheckError(
+                        f"订单查询页未查到订单 {order_id}（近3个月与3个月前订单均未找到，可能店铺不匹配或订单不存在）"
+                    )
+                logger.info(
+                    "[{}] 已通过「3个月前订单」兜底查到历史订单 {}",
+                    self._shop.shop_name,
+                    order_id,
+                )
+
+            # 3. 严格校验 DOM 节点 + 直接读取订单行 React Fiber 原始记录
+            parsed = await self._extract_order_row_from_page(order_id=order_id, goods_id=goods_id)
+
+            if not parsed or not parsed.get("hasNameEl"):
+                raise PageElementCheckError(
+                    f"订单 {order_id} 已加载但未找到商品标题元素 (a._list-goodsName)"
+                )
+
+            product_name = str(parsed.get("fiberGoodsName") or parsed.get("productName") or "").strip()
+            if not product_name:
+                raise PageElementCheckError(f"订单 {order_id} 商品标题元素内容为空")
+
+            has_sku_el = bool(parsed.get("hasSkuEl"))
+            dom_sku_code = str(parsed.get("domSkuCode") or "").strip()
+            product_id = dom_sku_code
+            item_id = ""
+
+            # 优先使用已校验 order_sn 一致的 React Fiber 精确数据（彻底规避后台最小化 hover 漏弹）
+            if parsed.get("fiberMatched") and parsed.get("fiberHasOutGoodsKey"):
+                fiber_sku = str(parsed.get("fiberOutSkuSn") or "").strip()
+                fiber_item = str(parsed.get("fiberOutGoodsSn") or "").strip()
+                if fiber_sku and fiber_sku not in ("-", "--"):
+                    product_id = fiber_sku
+                item_id = "" if fiber_item in ("-", "--") else fiber_item
+
+                # 若页面存在规格编码元素且提取后依然为空，视为异常
+                if has_sku_el and not product_id:
+                    raise PageElementCheckError(f"订单 {order_id} 存在规格编码节点但提取为空")
+            else:
+                # 兜底：严格通过 page.hover() 触发悬浮框提取货号；若存在规格编码但未出现悬浮框，直接抛异常！
+                if not has_sku_el:
+                    raise PageElementCheckError(
+                        f"订单 {order_id} 既无法读取 React 订单对象，也未找到「规格编码」元素"
+                    )
+                tooltip_text = await self._hover_sku_and_read_tooltip(order_id, parsed.get("skuRect"))
+                if not tooltip_text:
+                    raise PageElementCheckError(
+                        f"订单 {order_id} 悬停「规格编码」后未弹出悬浮框（拒绝静默写空）"
+                    )
+                hover_sku, hover_item = parse_hover_codes(tooltip_text)
+                if hover_sku:
+                    product_id = hover_sku
+                if not hover_item and "商品编码" in tooltip_text:
+                    raise PageElementCheckError(
+                        f"订单 {order_id} 悬浮框包含「商品编码」但解析为空: {tooltip_text!r}"
+                    )
+                item_id = hover_item
+        finally:
+            if switched_to_old:
+                try:
+                    await self._switch_order_list_view(
+                        old_orders=False,
+                        context_tag=f"{self._shop.shop_id}_restore_recent_{order_id}",
+                    )
+                except Exception as restore_exc:
+                    logger.warning(
+                        "[{}] 切回「全部订单(近3个月)」视图失败（将在下次查询前自动恢复）: {}",
+                        self._shop.shop_name,
+                        restore_exc,
+                    )
+
+        res = OrderProductResult(
+            product_name=product_name,
+            product_id=product_id,
+            item_id=item_id,
+            found=True,
+        )
+        self._order_cache[cache_key] = res
+        # 仅将完整有效的三元组写入 SKU 缓存，避免空值扩散
+        if sku_key is not None and product_name and product_id and item_id:
+            self._sku_cache[sku_key] = res
+        return res
+
+    @staticmethod
+    def _is_old_order_list_url(url: str) -> bool:
+        return "/orders/list/old" in (url or "").lower()
+
+    async def _is_order_list_currently_empty(self) -> bool:
+        """检测当前订单列表是否已处于“0 个订单 / 暂无数据”空态，用于避免二次查询前误读旧空态。"""
+        async with self._page_lock:
+            result = await self._client.evaluate(
+                self._space_name,
+                """(() => {
+                    const body = document.body.innerText || '';
+                    const tablesText = [...document.querySelectorAll('table')]
+                        .map(t => t.innerText || '')
+                        .join('\\n');
+                    return (
+                        body.includes('共查询到 0 个订单') ||
+                        body.includes('共查询到0个订单') ||
+                        tablesText.includes('暂无数据')
+                    );
+                })()""",
+                page=self._order_page,
+            )
+        return bool(result)
+
+    async def _search_order_on_current_view(self, order_id: str) -> str:
+        """在当前订单列表视图中填入订单号、点击查询并等待列表结果。"""
+        was_empty = await self._is_order_list_currently_empty()
         await self._fill_and_verify_order_input(order_id)
         await self._click_query_button(order_id)
+        return await self._wait_order_list_ready(
+            order_id,
+            empty_grace_sec=1.8 if was_empty else 0.0,
+        )
 
-        # 2. 等待订单行真正渲染出目标 order_id
-        status = await self._wait_order_list_ready(order_id)
-        if status == "empty":
-            raise PageElementCheckError(
-                f"订单查询页未查到订单 {order_id}（可能超出页面默认时间范围或店铺不匹配）"
+    async def _switch_order_list_view(self, *, old_orders: bool, context_tag: str) -> None:
+        """在「全部订单(近3个月)」与「3个月前订单」视图间切换，优先 SPA 点击 Tab，失败时直跳路由。"""
+        target_url = OLD_ORDER_LIST_URL if old_orders else ORDER_LIST_URL
+
+        def _matches_target(url: str) -> bool:
+            low = (url or "").lower()
+            if old_orders:
+                return "/orders/list/old" in low
+            return "/orders/list" in low and "/orders/list/old" not in low
+
+        current_url = await self._client.url(self._space_name, page=self._order_page)
+        if _matches_target(current_url):
+            await self._wait_for_order_page_ready(timeout=20.0)
+            return
+
+        # 1. 优先尝试点击顶部 Tab 进行无刷新 SPA 切换
+        tab_match_expr = (
+            "t === '3个月前订单'"
+            if old_orders
+            else "(t.startsWith('全部订单(近3个月)') || t === '全部订单')"
+        )
+        async with self._page_lock:
+            clicked = await self._client.evaluate(
+                self._space_name,
+                f"""(() => {{
+                    const isMatch = (el) => {{
+                        const t = (el.innerText || '').trim();
+                        return {tab_match_expr};
+                    }};
+                    const isVisible = (el) => {{
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    }};
+                    // 优先在 Tab 组件内定位，避免命中侧边栏或弹窗里的同名文本
+                    const tabCandidates = [...document.querySelectorAll('[class*="TAB_tabItem"], [role="tab"]')]
+                        .filter(el => isMatch(el) && isVisible(el));
+                    if (tabCandidates.length > 0) {{
+                        tabCandidates[0].click();
+                        return true;
+                    }}
+                    const fallback = [...document.querySelectorAll('div, span, li, a, button')]
+                        .filter(el => isMatch(el) && isVisible(el));
+                    fallback.sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length);
+                    if (fallback.length > 0) {{
+                        fallback[0].click();
+                        return true;
+                    }}
+                    return false;
+                }})()""",
+                page=self._order_page,
             )
 
-        # 3. 严格校验 DOM 节点 + 直接读取订单行 React Fiber 原始记录
+        switched = False
+        if clicked:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                await self._check_captcha_on_page(self._order_page, context_tag)
+                cur = await self._client.url(self._space_name, page=self._order_page)
+                if _matches_target(cur):
+                    switched = True
+                    break
+                await asyncio.sleep(0.2)
+
+        # 2. 若点击 Tab 未生效，兜底直接跳转对应路由
+        if not switched:
+            await self._client.goto(
+                self._space_name,
+                target_url,
+                page=self._order_page,
+                options={"waitUntil": "domcontentloaded", "timeout": 30000},
+            )
+
+        relogged = await self._ensure_logged_in(
+            self._order_page, allow_relogin=True, wait_order_ready=False
+        )
+        if relogged and old_orders:
+            await self._client.goto(
+                self._space_name,
+                OLD_ORDER_LIST_URL,
+                page=self._order_page,
+                options={"waitUntil": "domcontentloaded", "timeout": 30000},
+            )
+            await self._ensure_logged_in(self._order_page, allow_relogin=False)
+
+        await self._wait_for_order_page_ready(timeout=20.0)
+        async with self._page_lock:
+            await self._dismiss_non_captcha_overlays()
+            if not self._debug:
+                try:
+                    await self._client.minimize_window(self._space_name, page=self._order_page)
+                except Exception:
+                    pass
+
+    async def _extract_order_row_from_page(
+        self,
+        *,
+        order_id: str,
+        goods_id: str | None = None,
+    ) -> dict[str, Any]:
+        """从当前订单查询页 DOM 与 React Fiber 提取目标订单的商品名称、规格编码与货号。"""
         goods_id_js = json.dumps(goods_id or "")
         order_id_js = json.dumps(order_id)
-        parsed = await self._client.evaluate(
+        return await self._client.evaluate(
             self._space_name,
             f"""(() => {{
                 const targetOrderId = {order_id_js};
@@ -1171,63 +1403,6 @@ class PddShopScraper:
             }})()""",
             page=self._order_page,
         )
-
-        if not parsed or not parsed.get("hasNameEl"):
-            raise PageElementCheckError(
-                f"订单 {order_id} 已加载但未找到商品标题元素 (a._list-goodsName)"
-            )
-
-        product_name = str(parsed.get("fiberGoodsName") or parsed.get("productName") or "").strip()
-        if not product_name:
-            raise PageElementCheckError(f"订单 {order_id} 商品标题元素内容为空")
-
-        has_sku_el = bool(parsed.get("hasSkuEl"))
-        dom_sku_code = str(parsed.get("domSkuCode") or "").strip()
-        product_id = dom_sku_code
-        item_id = ""
-
-        # 优先使用已校验 order_sn 一致的 React Fiber 精确数据（彻底规避后台最小化 hover 漏弹）
-        if parsed.get("fiberMatched") and parsed.get("fiberHasOutGoodsKey"):
-            fiber_sku = str(parsed.get("fiberOutSkuSn") or "").strip()
-            fiber_item = str(parsed.get("fiberOutGoodsSn") or "").strip()
-            if fiber_sku and fiber_sku not in ("-", "--"):
-                product_id = fiber_sku
-            item_id = "" if fiber_item in ("-", "--") else fiber_item
-
-            # 若页面存在规格编码元素且提取后依然为空，视为异常
-            if has_sku_el and not product_id:
-                raise PageElementCheckError(f"订单 {order_id} 存在规格编码节点但提取为空")
-        else:
-            # 兜底：严格通过 page.hover() 触发悬浮框提取货号；若存在规格编码但未出现悬浮框，直接抛异常！
-            if not has_sku_el:
-                raise PageElementCheckError(
-                    f"订单 {order_id} 既无法读取 React 订单对象，也未找到「规格编码」元素"
-                )
-            tooltip_text = await self._hover_sku_and_read_tooltip(order_id, parsed.get("skuRect"))
-            if not tooltip_text:
-                raise PageElementCheckError(
-                    f"订单 {order_id} 悬停「规格编码」后未弹出悬浮框（拒绝静默写空）"
-                )
-            hover_sku, hover_item = parse_hover_codes(tooltip_text)
-            if hover_sku:
-                product_id = hover_sku
-            if not hover_item and "商品编码" in tooltip_text:
-                raise PageElementCheckError(
-                    f"订单 {order_id} 悬浮框包含「商品编码」但解析为空: {tooltip_text!r}"
-                )
-            item_id = hover_item
-
-        res = OrderProductResult(
-            product_name=product_name,
-            product_id=product_id,
-            item_id=item_id,
-            found=True,
-        )
-        self._order_cache[cache_key] = res
-        # 仅将完整有效的三元组写入 SKU 缓存，避免空值扩散
-        if sku_key is not None and product_name and product_id and item_id:
-            self._sku_cache[sku_key] = res
-        return res
 
     async def _fill_and_verify_order_input(self, order_id: str) -> None:
         """填写订单编号并严格验证输入框值与目标一致。"""
@@ -1388,8 +1563,16 @@ class PddShopScraper:
 
         return ""
 
-    async def _wait_order_list_ready(self, order_id: str, timeout: float = 12.0) -> str:
-        deadline = time.monotonic() + timeout
+    async def _wait_order_list_ready(
+        self,
+        order_id: str,
+        timeout: float = 12.0,
+        *,
+        empty_grace_sec: float = 0.0,
+    ) -> str:
+        now = time.monotonic()
+        deadline = now + timeout
+        empty_grace_deadline = now + max(0.0, empty_grace_sec)
         while time.monotonic() < deadline:
             await self._check_captcha_on_page(
                 self._order_page, f"{self._shop.shop_id}_order_{order_id}"
@@ -1410,7 +1593,7 @@ class PddShopScraper:
                 )
             if state.get("matched"):
                 return "ready"
-            if state.get("empty"):
+            if state.get("empty") and time.monotonic() >= empty_grace_deadline:
                 return "empty"
             await asyncio.sleep(0.2)
         raise PageElementCheckError(f"订单列表搜索超时未出现订单号: order_id={order_id}")

@@ -1101,3 +1101,184 @@ def test_setup_logging_and_main_under_pythonw_none_stderr(
     assert "命令 run 执行异常退出" in content
 
 
+@pytest.mark.asyncio
+async def test_fetch_order_product_info_falls_back_to_old_orders_and_restores_recent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """近3个月订单页查空时自动切至「3个月前订单」兜底查询，完成后无论成败均切回默认视图。"""
+    import pdd_aftersale.scraper.pdd_pages as pages_mod
+
+    shop = ShopConfig(shop_id="343339448", shop_name="kocotree旗舰店", profile_id="Profile 5")
+
+    class _NoCaptcha:
+        async def handle_if_present(self, *args, **kwargs) -> bool:
+            return False
+
+    class _FakeOrderPageClient:
+        def __init__(
+            self,
+            *,
+            old_has_order: bool,
+            tab_click_works: bool = True,
+            initial_url: str = pages_mod.ORDER_LIST_URL,
+            old_initially_empty: bool = False,
+            delayed_old_polls: int = 0,
+        ) -> None:
+            self.current_url = initial_url
+            self.old_has_order = old_has_order
+            self.tab_click_works = tab_click_works
+            self.old_initially_empty = old_initially_empty
+            self.delayed_old_polls = delayed_old_polls
+            self.input_value = ""
+            self.queried_views: list[str] = []
+            self.goto_urls: list[str] = []
+            self.wait_polls_in_old = 0
+            self.minimized_count = 0
+
+        async def url(self, space: str, page: str = "p1") -> str:
+            return self.current_url
+
+        async def goto(self, space: str, url: str, page: str = "p1", options=None) -> dict:
+            self.goto_urls.append(url)
+            self.current_url = url
+            self.input_value = ""
+            return {"url": url}
+
+        async def call(self, method: str, params: dict) -> dict:
+            return {"ok": True}
+
+        async def fill(self, space: str, selector: str, value: str, page: str = "p1", options=None) -> dict:
+            self.input_value = value
+            return {"ok": True}
+
+        async def click(self, space: str, selector: str, page: str = "p1") -> dict:
+            self.queried_views.append(self.current_url)
+            return {"ok": True}
+
+        async def minimize_window(self, space: str, page: str = "p1") -> dict:
+            self.minimized_count += 1
+            return {"ok": True}
+
+        async def evaluate(self, space: str, expression: str, arg=None, page: str = "p1"):
+            # Tab 切换点击
+            if "3个月前订单" in expression and "TAB_tabItem" in expression:
+                if self.tab_click_works:
+                    self.current_url = pages_mod.OLD_ORDER_LIST_URL
+                    self.input_value = ""
+                    return True
+                return False
+            if "全部订单(近3个月)" in expression and "TAB_tabItem" in expression:
+                if self.tab_click_works:
+                    self.current_url = pages_mod.ORDER_LIST_URL
+                    self.input_value = ""
+                    return True
+                return False
+            # 订单页输入框与查询按钮就绪校验
+            if 'b.innerText || \'\').trim() === \'查询\'' in expression:
+                return True
+            # 校验输入框已填值
+            if "?.value || '').trim()" in expression:
+                return self.input_value
+            # 查询前检测是否为空态
+            if "tablesText.includes('暂无数据')" in expression and "const matched =" not in expression:
+                return self.old_initially_empty and ("/orders/list/old" in self.current_url)
+            # 等待订单列表结果
+            if "const matched =" in expression:
+                if "/orders/list/old" not in self.current_url:
+                    return {"empty": True, "matched": False}
+                self.wait_polls_in_old += 1
+                if self.old_has_order and self.wait_polls_in_old > self.delayed_old_polls:
+                    return {"empty": False, "matched": True}
+                return {"empty": True, "matched": False}
+            # 提取订单行 DOM / React Fiber 数据
+            if "table a._list-goodsName" in expression:
+                return {
+                    "hasNameEl": True,
+                    "productName": "KK树小学生书包",
+                    "hasSkuEl": True,
+                    "domSkuCode": "6941716529024",
+                    "skuRect": None,
+                    "fiberMatched": True,
+                    "fiberOrderSn": self.input_value,
+                    "fiberGoodsName": "KK树小学生书包",
+                    "fiberOutSkuSn": "6941716529024",
+                    "fiberHasOutGoodsKey": True,
+                    "fiberOutGoodsSn": "KQ22253KQ22254KQ24128",
+                }
+            # 非验证码弹窗清理
+            return {"clicked": 0, "hidden": 0, "restoredScroll": False, "details": []}
+
+    async def fast_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr(pages_mod.asyncio, "sleep", fast_sleep)
+
+    # 场景 1：近3个月查空 -> 点击 Tab 切到3个月前订单查到 -> 自动切回近3个月并缓存 SKU
+    c1 = _FakeOrderPageClient(old_has_order=True, tab_click_works=True)
+    s1 = PddShopScraper(client=c1, shop=shop, captcha_handler=_NoCaptcha(), debug=False, enable_watchdog=False)  # type: ignore[arg-type]
+    res1 = await s1.fetch_order_product_info(
+        "260720-587726865993155",
+        goods_id="588628868331",
+        sku_info="学士红（送笔袋）,M",
+    )
+    assert res1.product_name == "KK树小学生书包"
+    assert res1.product_id == "6941716529024"
+    assert res1.item_id == "KQ22253KQ22254KQ24128"
+    assert c1.queried_views == [pages_mod.ORDER_LIST_URL, pages_mod.OLD_ORDER_LIST_URL]
+    assert c1.current_url == pages_mod.ORDER_LIST_URL
+    assert c1.goto_urls == []
+    # 同 SKU 第二次直接命中内存缓存，不再查页
+    res1_cached = await s1.fetch_order_product_info(
+        "260720-999999999999999",
+        goods_id="588628868331",
+        sku_info="学士红（送笔袋）,M",
+    )
+    assert res1_cached == res1
+    assert s1.sku_cache_hits == 1
+    assert s1.order_page_queries == 1
+
+    # 场景 2：两个视图均查不到 -> 抛出 PageElementCheckError，同时 finally 仍恢复到近3个月视图
+    c2 = _FakeOrderPageClient(old_has_order=False, tab_click_works=True)
+    s2 = PddShopScraper(client=c2, shop=shop, captcha_handler=_NoCaptcha(), debug=True, enable_watchdog=False)  # type: ignore[arg-type]
+    with pytest.raises(PageElementCheckError, match="近3个月与3个月前订单均未找到"):
+        await s2.fetch_order_product_info("260101-000000000000000")
+    assert c2.queried_views == [pages_mod.ORDER_LIST_URL, pages_mod.OLD_ORDER_LIST_URL]
+    assert c2.current_url == pages_mod.ORDER_LIST_URL
+
+    # 场景 3：点击 Tab 未生效时自动回退 goto 对应路由，且上次停留在旧页时自动先切回近3个月
+    c3 = _FakeOrderPageClient(
+        old_has_order=True,
+        tab_click_works=False,
+        initial_url=pages_mod.OLD_ORDER_LIST_URL,
+    )
+    s3 = PddShopScraper(client=c3, shop=shop, captcha_handler=_NoCaptcha(), debug=False, enable_watchdog=False)  # type: ignore[arg-type]
+    res3 = await s3.fetch_order_product_info("260424-071114432073198")
+    assert res3.item_id == "KQ22253KQ22254KQ24128"
+    assert c3.goto_urls == [
+        pages_mod.ORDER_LIST_URL,
+        pages_mod.OLD_ORDER_LIST_URL,
+        pages_mod.ORDER_LIST_URL,
+    ]
+    assert c3.current_url == pages_mod.ORDER_LIST_URL
+
+    # 场景 4：3个月前订单页初始为空态且后端延迟 2 轮返回数据时，宽限期内不误判为空
+    now_box = [100.0]
+
+    def fake_monotonic() -> float:
+        now_box[0] += 0.3
+        return now_box[0]
+
+    monkeypatch.setattr(pages_mod.time, "monotonic", fake_monotonic)
+    c4 = _FakeOrderPageClient(
+        old_has_order=True,
+        tab_click_works=True,
+        old_initially_empty=True,
+        delayed_old_polls=2,
+    )
+    s4 = PddShopScraper(client=c4, shop=shop, captcha_handler=_NoCaptcha(), debug=True, enable_watchdog=False)  # type: ignore[arg-type]
+    res4 = await s4.fetch_order_product_info("260720-587726865993155")
+    assert res4.product_id == "6941716529024"
+    assert c4.wait_polls_in_old == 3
+    assert c4.current_url == pages_mod.ORDER_LIST_URL
+
+
